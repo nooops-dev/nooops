@@ -1,0 +1,368 @@
+name: Sign CLI Release (TUF 2-of-3)
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release semver version (e.g. 0.1.1)"
+        required: true
+        type: string
+      open_pr:
+        description: "Open a pull request with the signed release files"
+        required: false
+        default: true
+        type: boolean
+
+permissions: {}
+
+concurrency:
+  group: release-cli-${{ inputs.version || github.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+          cache: npm
+
+      - name: Validate release version matches cli/package.json and daemon/nooopsd.mjs
+        env:
+          RELEASE_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          if ! [[ "$RELEASE_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Invalid version '$RELEASE_VERSION'. Expected semantic version like 0.1.1." >&2
+            exit 1
+          fi
+          node -e '
+            const fs = require("node:fs");
+            const expected = process.env.RELEASE_VERSION;
+            const cliPkg = JSON.parse(fs.readFileSync("cli/package.json", "utf8"));
+            if (cliPkg.version !== expected) {
+              console.error(`Version mismatch: inputs.version=${expected}, cli/package.json=${cliPkg.version}`);
+              process.exit(1);
+            }
+            const daemonSrc = fs.readFileSync("daemon/nooopsd.mjs", "utf8");
+            const m = /version:\s*"([0-9]+\.[0-9]+\.[0-9]+)"/.exec(daemonSrc);
+            if (!m || m[1] !== expected) {
+              console.error(`Version mismatch: inputs.version=${expected}, daemon/nooopsd.mjs=${m ? m[1] : "(missing)"}`);
+              process.exit(1);
+            }
+          '
+
+      - name: Install, typecheck, test, scan, and build candidate bundle
+        run: |
+          set -euo pipefail
+          npm ci
+          npm run typecheck
+          npm test
+          bash scripts/check-build-paths.sh
+          node scripts/scan-keys.mjs --tracked
+          npm run build -w @nooops/cli
+          bash scripts/check-build-paths.sh
+
+      - name: Stage candidate artifacts
+        run: |
+          set -euo pipefail
+          mkdir -p "${RUNNER_TEMP}/candidate-release"
+          cp ui/public/cli.mjs "${RUNNER_TEMP}/candidate-release/cli.mjs"
+          cp daemon/nooopsd.mjs "${RUNNER_TEMP}/candidate-release/nooopsd.mjs"
+
+      - name: Upload candidate artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: candidate-cli-v${{ inputs.version }}
+          path: |
+            ${{ runner.temp }}/candidate-release/cli.mjs
+            ${{ runner.temp }}/candidate-release/nooopsd.mjs
+
+  sign-part-1:
+    needs: build
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: cli-release-1
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+
+      - name: Download candidate artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: candidate-cli-v${{ inputs.version }}
+          path: ${{ runner.temp }}/candidate-release
+
+      - name: Add TUF targets signature 1 of 2 (cli-release-1 environment)
+        env:
+          RELEASE_VERSION: ${{ inputs.version }}
+          TUF_TARGETS_KEY_1: ${{ secrets.TUF_TARGETS_KEY_1 }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${TUF_TARGETS_KEY_1:-}" ]]; then
+            echo "Missing required environment secret in cli-release-1: TUF_TARGETS_KEY_1." >&2
+            exit 1
+          fi
+
+          KEY_DIR="${RUNNER_TEMP}/tuf-keys-1"
+          mkdir -p "$KEY_DIR" "${RUNNER_TEMP}/partial-release"
+          chmod 700 "$KEY_DIR"
+
+          cp ui/public/root.json "${KEY_DIR}/root.json"
+          printf '%s' "$TUF_TARGETS_KEY_1" > "${KEY_DIR}/targets-1.json"
+          chmod 600 "${KEY_DIR}/targets-1.json"
+
+          node cli/scripts/sign-release.mjs \
+            --sign-partial "$KEY_DIR" \
+            --version "$RELEASE_VERSION" \
+            --file "${RUNNER_TEMP}/candidate-release/cli.mjs" \
+            --file "${RUNNER_TEMP}/candidate-release/nooopsd.mjs" \
+            --existing-targets ui/public/targets.json \
+            --out "${RUNNER_TEMP}/partial-release"
+
+      - name: Clean up ephemeral signing key 1
+        if: always()
+        run: rm -rf "${RUNNER_TEMP}/tuf-keys-1"
+
+      - name: Upload partially signed targets.json
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: partial-targets-v${{ inputs.version }}
+          path: ${{ runner.temp }}/partial-release/targets.json
+
+  sign-part-2-and-release:
+    needs: sign-part-1
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment: cli-release-2
+    permissions:
+      contents: write
+      pull-requests: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+
+      - name: Validate release version and ensure tag does not already exist
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          if ! [[ "$RELEASE_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Invalid version '$RELEASE_VERSION'. Expected semantic version like 0.1.1." >&2
+            exit 1
+          fi
+          TAG="v${RELEASE_VERSION}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Error: GitHub Release ${TAG} already exists. Refusing to overwrite existing release." >&2
+            exit 1
+          fi
+
+      - name: Download candidate artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: candidate-cli-v${{ inputs.version }}
+          path: ${{ runner.temp }}/candidate-release
+
+      - name: Download partially signed targets.json
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: partial-targets-v${{ inputs.version }}
+          path: ${{ runner.temp }}/partial-release
+
+      - name: Co-sign targets.json (2 of 3) and sign timestamp.json (cli-release-2 environment)
+        env:
+          RELEASE_VERSION: ${{ inputs.version }}
+          TUF_TARGETS_KEY_2: ${{ secrets.TUF_TARGETS_KEY_2 }}
+          TUF_TIMESTAMP_KEY_1: ${{ secrets.TUF_TIMESTAMP_KEY_1 }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${TUF_TARGETS_KEY_2:-}" || -z "${TUF_TIMESTAMP_KEY_1:-}" ]]; then
+            echo "Missing required environment secrets in cli-release-2: TUF_TARGETS_KEY_2, TUF_TIMESTAMP_KEY_1." >&2
+            exit 1
+          fi
+
+          KEY_DIR="${RUNNER_TEMP}/tuf-keys-2"
+          mkdir -p "$KEY_DIR"
+          chmod 700 "$KEY_DIR"
+
+          cp ui/public/root.json "${KEY_DIR}/root.json"
+          printf '%s' "$TUF_TARGETS_KEY_2" > "${KEY_DIR}/targets-2.json"
+          printf '%s' "$TUF_TIMESTAMP_KEY_1" > "${KEY_DIR}/timestamp-1.json"
+          chmod 600 "${KEY_DIR}/"*.json
+
+          node cli/scripts/sign-release.mjs \
+            --cosign "$KEY_DIR" \
+            --targets "${RUNNER_TEMP}/partial-release/targets.json" \
+            --file "${RUNNER_TEMP}/candidate-release/cli.mjs" \
+            --file "${RUNNER_TEMP}/candidate-release/nooopsd.mjs" \
+            --out ui/public
+
+      - name: Clean up ephemeral signing key 2
+        if: always()
+        run: rm -rf "${RUNNER_TEMP}/tuf-keys-2"
+
+      - name: Verify signed bundle and confirm no private keys leaked
+        env:
+          RELEASE_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          if grep -q "PRIVATE KEY" ui/public/*.json; then
+            echo "Private key material detected in ui/public/*.json!" >&2
+            exit 1
+          fi
+          node -e '
+            const crypto = require("node:crypto");
+            const fs = require("node:fs");
+            const canonical = (v) => {
+              if (v === null || typeof v !== "object") return JSON.stringify(v);
+              if (Array.isArray(v)) return `[${v.map((x) => (x === undefined ? "null" : canonical(x))).join(",")}]`;
+              return `{${Object.keys(v).sort().filter((k) => v[k] !== undefined).map((k) => `${JSON.stringify(k)}:${canonical(v[k])}`).join(",")}}`;
+            };
+            const sha256 = (b) => crypto.createHash("sha256").update(b).digest("hex");
+            const verifyRole = (env, keys, role, name) => {
+              const payload = Buffer.from(canonical(env.signed), "utf8");
+              const allowed = new Set(role.keyids);
+              const seenSpki = new Set();
+              let count = 0;
+              for (const s of env.signatures) {
+                if (!allowed.has(s.keyid)) continue;
+                const pem = keys[s.keyid];
+                if (!pem || sha256(Buffer.from(pem, "utf8")).slice(0, 16) !== s.keyid) continue;
+                const pub = crypto.createPublicKey(pem);
+                if (pub.asymmetricKeyType !== "ed25519") continue;
+                const der = pub.export({ type: "spki", format: "der" }).toString("base64");
+                if (seenSpki.has(der)) continue;
+                if (crypto.verify(null, payload, pub, Buffer.from(s.sig, "base64"))) {
+                  seenSpki.add(der);
+                  count += 1;
+                }
+              }
+              if (count < role.threshold) throw new Error(`${name}: ${count}/${role.threshold} valid signatures`);
+            };
+            const root = JSON.parse(fs.readFileSync("ui/public/root.json", "utf8"));
+            const targets = JSON.parse(fs.readFileSync("ui/public/targets.json", "utf8"));
+            const timestamp = JSON.parse(fs.readFileSync("ui/public/timestamp.json", "utf8"));
+            verifyRole(root, root.signed.keys, root.signed.roles.root, "root");
+            verifyRole(targets, root.signed.keys, root.signed.roles.targets, "targets");
+            verifyRole(timestamp, root.signed.keys, root.signed.roles.timestamp, "timestamp");
+            if (sha256(Buffer.from(canonical(targets), "utf8")) !== timestamp.signed.targetsSha256) {
+              throw new Error("targets SHA-256 mismatch against timestamp");
+            }
+            for (const targetName of ["cli.mjs", "nooopsd.mjs"]) {
+              const info = targets.signed.targets[targetName];
+              const bytes = fs.readFileSync(`ui/public/${targetName}`);
+              if (!info || info.version !== process.env.RELEASE_VERSION || info.size !== bytes.byteLength || info.sha256 !== sha256(bytes)) {
+                throw new Error(`Target verification failed for ${targetName}`);
+              }
+              console.log("Verified TUF release:", targetName, info.version, "sha256:", info.sha256);
+            }
+          '
+
+      - name: Generate CycloneDX SBOM and SHA256SUMS
+        run: |
+          set -euo pipefail
+          node scripts/generate-sbom.mjs --out ui/public/sbom.cdx.json
+          (cd ui/public && sha256sum cli.mjs nooopsd.mjs root.json targets.json timestamp.json sbom.cdx.json > SHA256SUMS)
+
+      - name: Attest build provenance (SLSA / GitHub OIDC)
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            ui/public/cli.mjs
+            ui/public/nooopsd.mjs
+            ui/public/SHA256SUMS
+            ui/public/sbom.cdx.json
+
+      - name: Upload signed release bundle artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: nooops-cli-v${{ inputs.version }}
+          path: |
+            ui/public/cli.mjs
+            ui/public/nooopsd.mjs
+            ui/public/root.json
+            ui/public/targets.json
+            ui/public/timestamp.json
+            ui/public/SHA256SUMS
+            ui/public/sbom.cdx.json
+
+      - name: Create GitHub Release with signed artifacts
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          TAG="v${RELEASE_VERSION}"
+          FILES=(
+            ui/public/cli.mjs
+            ui/public/nooopsd.mjs
+            ui/public/root.json
+            ui/public/targets.json
+            ui/public/timestamp.json
+            ui/public/SHA256SUMS
+            ui/public/sbom.cdx.json
+          )
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Error: GitHub Release ${TAG} already exists. Refusing to overwrite existing release." >&2
+            exit 1
+          fi
+          gh release create "$TAG" "${FILES[@]}" \
+            --title "NoOops CLI ${TAG}" \
+            --notes "Signed via split \`cli-release-1\` + \`cli-release-2\` GitHub Actions workflow using ephemeral TUF 2-of-3 keys and GitHub OIDC build provenance attestations. Includes SHA256SUMS and CycloneDX 1.5 SBOM (sbom.cdx.json)."
+
+      - name: Open Pull Request with signed release
+        if: inputs.open_pr
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          BRANCH="release/cli-v${RELEASE_VERSION}"
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git checkout -B "$BRANCH"
+          git add ui/public/cli.mjs ui/public/nooopsd.mjs ui/public/root.json ui/public/targets.json ui/public/timestamp.json ui/public/SHA256SUMS ui/public/sbom.cdx.json
+          if git diff --cached --quiet; then
+            echo "No changes to release files."
+            exit 0
+          fi
+          git commit -m "chore(release): signed cli.mjs and nooopsd.mjs v${RELEASE_VERSION}"
+          git -c http.https://github.com/.extraheader="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GITHUB_TOKEN" | base64 -w0)" push --force-with-lease origin "$BRANCH"
+          gh pr create \
+            --base main \
+            --head "$BRANCH" \
+            --title "Release signed cli.mjs & nooopsd.mjs v${RELEASE_VERSION}" \
+            --body "Signed via manual-approved \`cli-release\` GitHub Actions workflow using ephemeral TUF 2-of-3 keys." \
+            || echo "PR already exists for $BRANCH"

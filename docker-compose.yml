@@ -1,0 +1,36 @@
+services:
+  nooops:
+    build: .
+    container_name: nooops
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - "/tmp:rw,noexec,nosuid,size=64m"
+    cap_drop:
+      - "ALL"
+    security_opt:
+      - "no-new-privileges:true"
+    pids_limit: 256
+    mem_limit: 512m
+    ports:
+      # Bind to localhost when fronting with Tailscale Serve, Caddy, or Nginx.
+      # Change to "8787:8787" only if intentionally exposing directly on a trusted LAN.
+      - "127.0.0.1:8787:8787"
+    # Store optional secrets (KEK_B64, GITHUB_APP_CLIENT_SECRET, RESEND_API_KEY, VAPID_PRIVATE_KEY)
+    # in an untracked root-only env file (`chmod 0600 .env`) rather than pasting raw secrets inline in YAML:
+    # env_file:
+    #   - .env
+    environment:
+      # Public or Tailscale HTTPS URL where you access the vault:
+      APP_ORIGIN: "${APP_ORIGIN:-http://localhost:8787}"
+      # "single" (default): allows creating 1 owner account, then auto-closes registration.
+      # "closed": disables all new registrations.
+      # "open": allows multiple accounts.
+      REGISTRATION_MODE: "${REGISTRATION_MODE:-single}"
+      # Set to "1" when running behind Tailscale Serve, Caddy, Nginx, or Traefik:
+      TRUST_PROXY: "${TRUST_PROXY:-0}"
+    volumes:
+      - nooops-data:/data
+
+volumes:
+  nooops-data:

@@ -1,0 +1,27 @@
+export interface Env {
+  DB: D1Database;
+  ASSETS?: Fetcher;
+  KEK_B64: string;
+  KEK_VERSION: string;
+  /** Optional JSON map of version -> base64 32-byte KEK (e.g. {"1":"...","2":"..."}) for zero-downtime KEK rotation. */
+  KEK_KEYRING_JSON?: string;
+  APP_ORIGIN: string;
+  RESEND_API_KEY?: string;
+  GITHUB_APP_SLUG?: string;
+  GITHUB_APP_CLIENT_ID?: string;
+  GITHUB_APP_CLIENT_SECRET?: string;
+  GITHUB_MARKETPLACE_WEBHOOK_SECRET?: string;
+  /** Optional overrides for the approval hold loop (milliseconds). */
+  APPROVAL_HOLD_MS?: string;
+  APPROVAL_POLL_MS?: string;
+  /** Web Push (VAPID) key pair, base64url. The private half is a Worker secret. */
+  VAPID_PUBLIC_KEY?: string;
+  VAPID_PRIVATE_KEY?: string;
+  /**
+   * Controls /api/auth/register* availability:
+   * - "closed" (default when unset): registrations return 403
+   * - "single": allows only the first verified owner account (recommended for self-hosting)
+   * - "open": allows public account registration
+   */
+  REGISTRATION_MODE?: string;
+}
