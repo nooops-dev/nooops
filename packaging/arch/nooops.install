@@ -1,0 +1,31 @@
+post_install() {
+  echo "Run 'sudo nooops-daemon-setup --user <USERNAME>' to enable the privilege-separated nooopsd service."
+}
+
+post_upgrade() {
+  PKG_ROOT="/usr/share/nooops/trusted-root.json"
+  ETC_ROOT="/etc/nooops/trusted-root.json"
+  if [ -f "$PKG_ROOT" ] && [ -d /etc/nooops ]; then
+    if [ ! -f "$ETC_ROOT" ]; then
+      install -m 0644 -o root -g root "$PKG_ROOT" "$ETC_ROOT"
+    elif command -v node >/dev/null 2>&1 && node -e '
+      const fs = require("node:fs");
+      const pkg = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+      const etc = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
+      const pv = Number(pkg && pkg.signed && pkg.signed.version);
+      const ev = Number(etc && etc.signed && etc.signed.version);
+      process.exit(Number.isInteger(pv) && pv > 0 && (!Number.isInteger(ev) || pv > ev) ? 0 : 1);
+    ' "$PKG_ROOT" "$ETC_ROOT" 2>/dev/null; then
+      install -m 0644 -o root -g root "$PKG_ROOT" "$ETC_ROOT"
+    fi
+  fi
+  if [ -x /usr/share/nooops/daemon/install.sh ] && [ -f /etc/nooops/config.json ] && [ -d /run/systemd/system ]; then
+    /usr/share/nooops/daemon/install.sh --upgrade
+  fi
+}
+
+pre_remove() {
+  if [ -d /run/systemd/system ]; then
+    systemctl stop nooops-promote.path nooops-promote.service nooops-updater.timer nooops-updater.service nooopsd.service nooopsd.socket >/dev/null 2>&1 || true
+  fi
+}

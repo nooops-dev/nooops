@@ -1,0 +1,1568 @@
+export type AuthIn = "header" | "query" | "google_sa";
+
+// Older rows store method lists per path. Require explicit non-empty read-only method lists.
+export function isReadOnly(encoded?: string | null): boolean {
+  if (encoded == null) return false;
+  try {
+    const rules = JSON.parse(encoded);
+    if (!Array.isArray(rules) || rules.length === 0) return false;
+    return rules.every(
+      (rule) =>
+        rule &&
+        typeof rule === "object" &&
+        Array.isArray(rule.methods) &&
+        rule.methods.length > 0 &&
+        rule.methods.every(
+          (method: unknown) =>
+            typeof method === "string" && ["GET", "HEAD"].includes(method.toUpperCase()),
+        ),
+    );
+  } catch {
+    return false;
+  }
+}
+
+export interface ServiceDef {
+  id: string;
+  name: string;
+  base_url: string;
+  auth_in: AuthIn;
+  auth_header?: string;
+  auth_prefix?: string;
+  auth_param?: string;
+  auth_scope?: string;
+  /** High-privilege write services cannot be silently inherited from Org level. */
+  non_inheritable?: boolean;
+  /** Where people get their key. Shown next to the key field. */
+  signup_url?: string;
+  /** One or two sentences for keys that are easy to mix up or that run out. */
+  key_hint?: string;
+  cost_per_call_cad?: number;
+  /** Optional data URL for an owner-created service icon. */
+  icon_data_url?: string;
+  /** ID from the bundled searchable service brand directory. */
+  brand_id?: string;
+  custom?: boolean;
+}
+
+const VALID_PARAM_RE = /^[A-Za-z0-9_.-]+$/;
+const VALID_HEADER_NAME_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+const CONTROL_CHARS_RE = /[\x00-\x1f\x7f]/;
+const GOOGLE_SCOPE_PREFIX = "https://www.googleapis.com/auth/";
+
+export function validateServiceDef(s: ServiceDef): string[] {
+  const errors: string[] = [];
+
+  if (!s.id || !/^[a-z0-9-]+$/.test(s.id)) {
+    errors.push(`${s.id || "<empty>"}: service id must be lowercase alphanumeric + '-'`);
+  }
+  if (!s.base_url.startsWith("https://")) {
+    errors.push(`${s.id}: base_url must start with https://`);
+  }
+  try {
+    const u = new URL(s.base_url);
+    if (u.protocol !== "https:") {
+      errors.push(`${s.id}: base_url protocol must be https:`);
+    }
+    if (u.username || u.password) {
+      errors.push(`${s.id}: base_url must not contain userinfo credentials`);
+    }
+    if (u.search || u.hash) {
+      errors.push(`${s.id}: base_url must not contain query parameters or fragments`);
+    }
+  } catch {
+    errors.push(`${s.id}: base_url is not a valid URL`);
+  }
+
+  if (s.auth_in !== "google_sa" && s.auth_scope) {
+    errors.push(`${s.id}: auth_scope is only valid when auth_in is "google_sa"`);
+  }
+
+  if (s.auth_in === "header") {
+    const hdr = s.auth_header?.trim() ?? "";
+    if (!hdr) {
+      errors.push(`${s.id}: auth_header must not be empty in header mode`);
+    } else if (!VALID_HEADER_NAME_RE.test(hdr)) {
+      errors.push(`${s.id}: auth_header must be a valid HTTP header token without whitespace or control chars`);
+    }
+    if (s.auth_prefix !== undefined && CONTROL_CHARS_RE.test(s.auth_prefix)) {
+      errors.push(`${s.id}: auth_prefix must not contain CR, LF, or control characters`);
+    }
+    if (s.auth_param) {
+      errors.push(`${s.id}: auth_param must not be set in header mode`);
+    }
+  } else if (s.auth_in === "query") {
+    if (!s.auth_param?.trim()) {
+      errors.push(`${s.id}: auth_param must not be empty in query mode`);
+    } else if (!VALID_PARAM_RE.test(s.auth_param)) {
+      errors.push(`${s.id}: auth_param may contain only letters, digits, '_', '-' and '.'`);
+    }
+    if (s.auth_header || s.auth_prefix) {
+      errors.push(`${s.id}: auth_header/auth_prefix must not be set in query mode`);
+    }
+  } else if (s.auth_in === "google_sa") {
+    if (!s.auth_scope?.trim()) {
+      errors.push(`${s.id}: auth_scope is required in google_sa mode`);
+    } else {
+      const scopes = s.auth_scope.trim().split(/\s+/);
+      if (!scopes.every((sc) => sc.startsWith(GOOGLE_SCOPE_PREFIX))) {
+        errors.push(`${s.id}: auth_scope URLs must start with ${GOOGLE_SCOPE_PREFIX}`);
+      }
+    }
+    if (s.auth_header || s.auth_param) {
+      errors.push(`${s.id}: google_sa must not set auth_header or auth_param`);
+    }
+  }
+
+  return errors;
+}
+
+export function validateCatalogue(services: ServiceDef[]): void {
+  const seen = new Set<string>();
+  const allErrors: string[] = [];
+  for (const s of services) {
+    if (seen.has(s.id)) {
+      allErrors.push(`duplicate service id: ${s.id}`);
+    }
+    seen.add(s.id);
+    allErrors.push(...validateServiceDef(s));
+  }
+  if (allErrors.length > 0) {
+    throw new Error(`Invalid catalogue:\n- ${allErrors.join("\n- ")}`);
+  }
+}
+
+export const DEFAULT_CATALOGUE: ServiceDef[] = [
+  {
+    id: "openai",
+    name: "OpenAI",
+    base_url: "https://api.openai.com",
+    auth_in: "header",
+    auth_header: "Authorization",
+    auth_prefix: "Bearer ",
+    signup_url: "https://platform.openai.com/api-keys",
+  },
+  {
+    id: "deepseek",
+    name: "DeepSeek",
+    base_url: "https://api.deepseek.com",
+    auth_in: "header",
+    auth_header: "Authorization",
+    auth_prefix: "Bearer ",
+    signup_url: "https://platform.deepseek.com/api_keys",
+  },
+  {
+    id: "tavily",
+    name: "Tavily",
+    base_url: "https://api.tavily.com",
+    auth_in: "header",
+    auth_header: "Authorization",
+    auth_prefix: "Bearer ",
+    signup_url: "https://tavily.com/",
+    cost_per_call_cad: 0.008,
+  },
+  {
+    id: "pexels",
+    name: "Pexels",
+    base_url: "https://api.pexels.com",
+    auth_in: "header",
+    auth_header: "Authorization",
+    auth_prefix: "",
+    signup_url: "https://www.pexels.com/api/",
+  },
+  {
+    id: "elevenlabs",
+    name: "ElevenLabs",
+    base_url: "https://api.elevenlabs.io",
+    auth_in: "header",
+    auth_header: "xi-api-key",
+    auth_prefix: "",
+    signup_url: "https://elevenlabs.io/",
+  },
+  {
+    id: "resend",
+    name: "Resend",
+    base_url: "https://api.resend.com",
+    auth_in: "header",
+    auth_header: "Authorization",
+    auth_prefix: "Bearer ",
+    non_inheritable: true,
+    signup_url: "https://resend.com/api-keys",
+  },
+  {
+    id: "stripe",
+    name: "Stripe",
+    base_url: "https://api.stripe.com",
+    auth_in: "header",
+    auth_header: "Authorization",
+    auth_prefix: "Bearer ",
+    non_inheritable: true,
+    signup_url: "https://dashboard.stripe.com/apikeys",
+  },
+  {
+    id: "cloudflare",
+    name: "Cloudflare",
+    base_url: "https://api.cloudflare.com",
+    auth_in: "header",
+    auth_header: "Authorization",
+    auth_prefix: "Bearer ",
+    signup_url: "https://dash.cloudflare.com/profile/api-tokens",
+  },
+  {
+    id: "cloudflare-rw",
+    name: "Cloudflare (Read/Write)",
+    base_url: "https://api.cloudflare.com",
+    auth_in: "header",
+    auth_header: "Authorization",
+    auth_prefix: "Bearer ",
+    non_inheritable: true,
+    signup_url: "https://dash.cloudflare.com/profile/api-tokens",
+  },
+  {
+    id: "github",
+    name: "GitHub",
+    base_url: "https://api.github.com",
+    auth_in: "header",
+    auth_header: "Authorization",
+    auth_prefix: "Bearer ",
+    signup_url: "https://github.com/settings/tokens",
+  },
+  {
+    id: "github-rw",
+    name: "GitHub (Read/Write)",
+    base_url: "https://api.github.com",
+    auth_in: "header",
+    auth_header: "Authorization",
+    auth_prefix: "Bearer ",
+    non_inheritable: true,
+    signup_url: "https://github.com/settings/tokens",
+  },
+  {
+    id: "geocoding",
+    name: "Google Maps Geocoding",
+    base_url: "https://maps.googleapis.com",
+    auth_in: "query",
+    auth_param: "key",
+    signup_url: "https://console.cloud.google.com/apis/credentials",
+  },
+  {
+    id: "pagespeed",
+    name: "Google PageSpeed Insights",
+    base_url: "https://www.googleapis.com",
+    auth_in: "query",
+    auth_param: "key",
+    signup_url: "https://console.cloud.google.com/apis/credentials",
+  },
+  {
+    id: "gsc",
+    name: "Google Search Console",
+    base_url: "https://searchconsole.googleapis.com",
+    auth_in: "google_sa",
+    auth_scope: "https://www.googleapis.com/auth/webmasters.readonly",
+    signup_url: "https://console.cloud.google.com/iam-admin/serviceaccounts",
+  },
+  {
+    id: "stitch",
+    name: "Google Stitch",
+    base_url: "https://stitch.googleapis.com",
+    auth_in: "header",
+    auth_header: "X-Goog-Api-Key",
+    auth_prefix: "",
+    signup_url: "https://stitch.withgoogle.com/settings",
+  },
+
+  // Games
+  {
+    id: "itch-io",
+    name: "itch.io",
+    base_url: "https://api.itch.io",
+    auth_in: "header",
+    auth_header: "Authorization",
+    auth_prefix: "Bearer ",
+    non_inheritable: true,
+    signup_url: "https://itch.io/user/settings/api-keys",
+  },
+  {
+    id: "steam",
+    name: "Steam Web API",
+    base_url: "https://api.steampowered.com",
+    auth_in: "query",
+    auth_param: "key",
+    signup_url: "https://steamcommunity.com/dev/apikey",
+  },
+  {
+    id: "twitch",
+    name: "Twitch",
+    base_url: "https://api.twitch.tv",
+    auth_in: "header",
+    auth_header: "Authorization",
+    auth_prefix: "Bearer ",
+    non_inheritable: true,
+    signup_url: "https://dev.twitch.tv/console/apps",
+  },
+  {
+    id: "igdb",
+    name: "IGDB",
+    base_url: "https://api.igdb.com",
+    auth_in: "header",
+    auth_header: "Authorization",
+    auth_prefix: "Bearer ",
+    signup_url: "https://dev.twitch.tv/console/apps",
+  },
+  {
+    id: "rawg",
+    name: "RAWG Video Games Database",
+    base_url: "https://api.rawg.io",
+    auth_in: "query",
+    auth_param: "key",
+    signup_url: "https://rawg.io/apidocs",
+  },
+  {
+    id: "steamgriddb",
+    name: "SteamGridDB",
+    base_url: "https://www.steamgriddb.com",
+    auth_in: "header",
+    auth_header: "Authorization",
+    auth_prefix: "Bearer ",
+    signup_url: "https://www.steamgriddb.com/profile/preferences/api",
+  },
+  {
+    id: "isthereanydeal",
+    name: "IsThereAnyDeal",
+    base_url: "https://api.isthereanydeal.com",
+    auth_in: "query",
+    auth_param: "key",
+    signup_url: "https://isthereanydeal.com/apps/my/",
+  },
+  {
+    id: "roblox",
+    name: "Roblox Open Cloud",
+    base_url: "https://apis.roblox.com",
+    auth_in: "header",
+    auth_header: "x-api-key",
+    auth_prefix: "",
+    non_inheritable: true,
+    signup_url: "https://create.roblox.com/dashboard/credentials",
+  },
+  {
+    id: "modrinth",
+    name: "Modrinth",
+    base_url: "https://api.modrinth.com",
+    auth_in: "header",
+    auth_header: "Authorization",
+    auth_prefix: "",
+    non_inheritable: true,
+    signup_url: "https://modrinth.com/settings/pats",
+  },
+  {
+    id: "curseforge",
+    name: "CurseForge",
+    base_url: "https://api.curseforge.com",
+    auth_in: "header",
+    auth_header: "x-api-key",
+    auth_prefix: "",
+    signup_url: "https://console.curseforge.com/",
+  },
+  {
+    id: "nexusmods",
+    name: "Nexus Mods",
+    base_url: "https://api.nexusmods.com",
+    auth_in: "header",
+    auth_header: "apikey",
+    auth_prefix: "",
+    signup_url: "https://www.nexusmods.com/users/myaccount?tab=api",
+  },
+  {
+    id: "hypixel",
+    name: "Hypixel",
+    base_url: "https://api.hypixel.net",
+    auth_in: "header",
+    auth_header: "API-Key",
+    auth_prefix: "",
+    signup_url: "https://developer.hypixel.net/dashboard",
+  },
+  {
+    id: "pubg",
+    name: "PUBG",
+    base_url: "https://api.pubg.com",
+    auth_in: "header",
+    auth_header: "Authorization",
+    auth_prefix: "Bearer ",
+    signup_url: "https://developer.pubg.com/",
+  },
+  {
+    id: "bungie",
+    name: "Bungie.net",
+    base_url: "https://www.bungie.net",
+    auth_in: "header",
+    auth_header: "X-API-Key",
+    auth_prefix: "",
+    signup_url: "https://www.bungie.net/en/Application",
+  },
+  {
+    id: "faceit",
+    name: "FACEIT",
+    base_url: "https://open.faceit.com",
+    auth_in: "header",
+    auth_header: "Authorization",
+    auth_prefix: "Bearer ",
+    signup_url: "https://developers.faceit.com/",
+  },
+  {
+    id: "startgg",
+    name: "start.gg",
+    base_url: "https://api.start.gg",
+    auth_in: "header",
+    auth_header: "Authorization",
+    auth_prefix: "Bearer ",
+    non_inheritable: true,
+    signup_url: "https://start.gg/admin/profile/developer",
+  },
+  {
+    id: "lichess",
+    name: "Lichess",
+    base_url: "https://lichess.org",
+    auth_in: "header",
+    auth_header: "Authorization",
+    auth_prefix: "Bearer ",
+    signup_url: "https://lichess.org/account/oauth/token",
+  },
+  {
+    id: "discord",
+    name: "Discord Bot",
+    base_url: "https://discord.com",
+    auth_in: "header",
+    auth_header: "Authorization",
+    auth_prefix: "Bot ",
+    non_inheritable: true,
+    signup_url: "https://discord.com/developers/applications",
+  },
+
+  // Music and events
+  {
+    id: "lastfm",
+    name: "Last.fm",
+    base_url: "https://ws.audioscrobbler.com",
+    auth_in: "query",
+    auth_param: "api_key",
+    signup_url: "https://www.last.fm/api/account/create",
+  },
+  {
+    id: "discogs",
+    name: "Discogs",
+    base_url: "https://api.discogs.com",
+    auth_in: "header",
+    auth_header: "Authorization",
+    auth_prefix: "Discogs token=",
+    signup_url: "https://www.discogs.com/settings/developers",
+  },
+  {
+    id: "genius",
+    name: "Genius",
+    base_url: "https://api.genius.com",
+    auth_in: "header",
+    auth_header: "Authorization",
+    auth_prefix: "Bearer ",
+    signup_url: "https://genius.com/api-clients",
+  },
+  {
+    id: "listenbrainz",
+    name: "ListenBrainz",
+    base_url: "https://api.listenbrainz.org",
+    auth_in: "header",
+    auth_header: "Authorization",
+    auth_prefix: "Token ",
+    signup_url: "https://listenbrainz.org/settings/",
+  },
+  {
+    id: "freesound",
+    name: "Freesound",
+    base_url: "https://freesound.org",
+    auth_in: "header",
+    auth_header: "Authorization",
+    auth_prefix: "Token ",
+    signup_url: "https://freesound.org/apiv2/apply/",
+  },
+  {
+    id: "jamendo",
+    name: "Jamendo",
+    base_url: "https://api.jamendo.com",
+    auth_in: "query",
+    auth_param: "client_id",
+    signup_url: "https://devportal.jamendo.com/",
+  },
+  {
+    id: "setlistfm",
+    name: "setlist.fm",
+    base_url: "https://api.setlist.fm",
+    auth_in: "header",
+    auth_header: "x-api-key",
+    auth_prefix: "",
+    signup_url: "https://www.setlist.fm/settings/api",
+  },
+  {
+    id: "ticketmaster",
+    name: "Ticketmaster Discovery",
+    base_url: "https://app.ticketmaster.com",
+    auth_in: "query",
+    auth_param: "apikey",
+    signup_url: "https://developer.ticketmaster.com/",
+  },
+
+  // Video, film and TV
+  {
+    id: "youtube",
+    name: "YouTube Data",
+    base_url: "https://youtube.googleapis.com",
+    auth_in: "query",
+    auth_param: "key",
+    signup_url: "https://console.cloud.google.com/apis/credentials",
+  },
+  {
+    id: "vimeo",
+    name: "Vimeo",
+    base_url: "https://api.vimeo.com",
+    auth_in: "header",
+    auth_header: "Authorization",
+    auth_prefix: "Bearer ",
+    non_inheritable: true,
+    signup_url: "https://developer.vimeo.com/apps",
+  },
+  {
+    id: "bunny-stream",
+    name: "Bunny Stream",
+    base_url: "https://video.bunnycdn.com",
+    auth_in: "header",
+    auth_header: "AccessKey",
+    auth_prefix: "",
+    non_inheritable: true,
+    signup_url: "https://dash.bunny.net/stream",
+  },
+  {
+    id: "tmdb",
+    name: "TMDB (The Movie Database)",
+    base_url: "https://api.themoviedb.org",
+    auth_in: "header",
+    auth_header: "Authorization",
+    auth_prefix: "Bearer ",
+    signup_url: "https://www.themoviedb.org/settings/api",
+  },
+  {
+    id: "omdb",
+    name: "OMDb",
+    base_url: "https://www.omdbapi.com",
+    auth_in: "query",
+    auth_param: "apikey",
+    signup_url: "https://www.omdbapi.com/apikey.aspx",
+  },
+  {
+    id: "trakt",
+    name: "Trakt",
+    base_url: "https://api.trakt.tv",
+    auth_in: "header",
+    auth_header: "trakt-api-key",
+    auth_prefix: "",
+    signup_url: "https://trakt.tv/oauth/applications",
+  },
+  {
+    id: "watchmode",
+    name: "Watchmode",
+    base_url: "https://api.watchmode.com",
+    auth_in: "header",
+    auth_header: "X-API-Key",
+    auth_prefix: "",
+    signup_url: "https://api.watchmode.com/requestApiKey",
+  },
+  {
+    id: "fanart",
+    name: "fanart.tv",
+    base_url: "https://webservice.fanart.tv",
+    auth_in: "query",
+    auth_param: "api_key",
+    signup_url: "https://fanart.tv/get-an-api-key/",
+  },
+
+  // Video, voice and image generation
+  {
+    id: "runway",
+    name: "Runway",
+    base_url: "https://api.dev.runwayml.com",
+    auth_in: "header",
+    auth_header: "Authorization",
+    auth_prefix: "Bearer ",
+    signup_url: "https://dev.runwayml.com/",
+  },
+  {
+    id: "luma",
+    name: "Luma Dream Machine",
+    base_url: "https://api.lumalabs.ai",
+    auth_in: "header",
+    auth_header: "Authorization",
+    auth_prefix: "Bearer ",
+    signup_url: "https://lumalabs.ai/dream-machine/api/keys",
+  },
+  {
+    id: "heygen",
+    name: "HeyGen",
+    base_url: "https://api.heygen.com",
+    auth_in: "header",
+    auth_header: "X-Api-Key",
+    auth_prefix: "",
+    signup_url: "https://app.heygen.com/settings",
+  },
+  {
+    id: "synthesia",
+    name: "Synthesia",
+    base_url: "https://api.synthesia.io",
+    auth_in: "header",
+    auth_header: "Authorization",
+    auth_prefix: "",
+    signup_url: "https://app.synthesia.io/",
+  },
+  {
+    id: "shotstack",
+    name: "Shotstack",
+    base_url: "https://api.shotstack.io",
+    auth_in: "header",
+    auth_header: "x-api-key",
+    auth_prefix: "",
+    signup_url: "https://dashboard.shotstack.io/",
+  },
+  {
+    id: "creatomate",
+    name: "Creatomate",
+    base_url: "https://api.creatomate.com",
+    auth_in: "header",
+    auth_header: "Authorization",
+    auth_prefix: "Bearer ",
+    signup_url: "https://creatomate.com/",
+  },
+  {
+    id: "replicate",
+    name: "Replicate",
+    base_url: "https://api.replicate.com",
+    auth_in: "header",
+    auth_header: "Authorization",
+    auth_prefix: "Bearer ",
+    signup_url: "https://replicate.com/account/api-tokens",
+  },
+  {
+    id: "stability",
+    name: "Stability AI",
+    base_url: "https://api.stability.ai",
+    auth_in: "header",
+    auth_header: "Authorization",
+    auth_prefix: "Bearer ",
+    signup_url: "https://platform.stability.ai/account/keys",
+  },
+  {
+    id: "assemblyai",
+    name: "AssemblyAI",
+    base_url: "https://api.assemblyai.com",
+    auth_in: "header",
+    auth_header: "Authorization",
+    auth_prefix: "",
+    signup_url: "https://www.assemblyai.com/dashboard/api-keys",
+  },
+  {
+    id: "deepgram",
+    name: "Deepgram",
+    base_url: "https://api.deepgram.com",
+    auth_in: "header",
+    auth_header: "Authorization",
+    auth_prefix: "Token ",
+    signup_url: "https://console.deepgram.com/",
+  },
+
+  // Images, GIFs and creator shops
+  {
+    id: "unsplash",
+    name: "Unsplash",
+    base_url: "https://api.unsplash.com",
+    auth_in: "header",
+    auth_header: "Authorization",
+    auth_prefix: "Client-ID ",
+    signup_url: "https://unsplash.com/oauth/applications",
+  },
+  {
+    id: "pixabay",
+    name: "Pixabay",
+    base_url: "https://pixabay.com",
+    auth_in: "query",
+    auth_param: "key",
+    signup_url: "https://pixabay.com/api/docs/",
+  },
+  {
+    id: "flickr",
+    name: "Flickr",
+    base_url: "https://api.flickr.com",
+    auth_in: "query",
+    auth_param: "api_key",
+    signup_url: "https://www.flickr.com/services/apps/create/",
+  },
+  {
+    id: "giphy",
+    name: "GIPHY",
+    base_url: "https://api.giphy.com",
+    auth_in: "query",
+    auth_param: "api_key",
+    signup_url: "https://developers.giphy.com/dashboard/",
+  },
+  {
+    id: "gumroad",
+    name: "Gumroad",
+    base_url: "https://api.gumroad.com",
+    auth_in: "header",
+    auth_header: "Authorization",
+    auth_prefix: "Bearer ",
+    non_inheritable: true,
+    signup_url: "https://gumroad.com/settings/advanced",
+  },
+
+  // Social media
+  {
+    id: "facebook",
+    name: "Facebook (Meta Graph API)",
+    base_url: "https://graph.facebook.com",
+    auth_in: "header",
+    auth_header: "Authorization",
+    auth_prefix: "Bearer ",
+    non_inheritable: true,
+    signup_url: "https://developers.facebook.com/tools/explorer/",
+    key_hint: "Paste an access token, not the App Secret on its own. For app-only calls, paste APP_ID|APP_SECRET as one value. User tokens last about 60 days.",
+  },
+  {
+    id: "instagram",
+    name: "Instagram",
+    base_url: "https://graph.instagram.com",
+    auth_in: "header",
+    auth_header: "Authorization",
+    auth_prefix: "Bearer ",
+    non_inheritable: true,
+    signup_url: "https://developers.facebook.com/apps/",
+    key_hint: "This token lasts 60 days, then you need a new one.",
+  },
+  {
+    id: "threads",
+    name: "Threads",
+    base_url: "https://graph.threads.net",
+    auth_in: "header",
+    auth_header: "Authorization",
+    auth_prefix: "Bearer ",
+    non_inheritable: true,
+    signup_url: "https://developers.facebook.com/tools/explorer/",
+    key_hint: "This token lasts 60 days, then you need a new one.",
+  },
+  {
+    id: "whatsapp",
+    name: "WhatsApp Business",
+    base_url: "https://graph.facebook.com",
+    auth_in: "header",
+    auth_header: "Authorization",
+    auth_prefix: "Bearer ",
+    non_inheritable: true,
+    signup_url: "https://business.facebook.com/settings/",
+    key_hint: "Use a system user token. The test token from the setup page stops working quickly.",
+  },
+  {
+    id: "meta-ads",
+    name: "Meta Ads",
+    base_url: "https://graph.facebook.com",
+    auth_in: "header",
+    auth_header: "Authorization",
+    auth_prefix: "Bearer ",
+    non_inheritable: true,
+    signup_url: "https://business.facebook.com/settings/",
+    key_hint: "Use a system user token. It can spend your ad budget if you give it that permission.",
+  },
+  {
+    id: "x-twitter",
+    name: "X (Twitter)",
+    base_url: "https://api.x.com",
+    auth_in: "header",
+    auth_header: "Authorization",
+    auth_prefix: "Bearer ",
+    signup_url: "https://developer.x.com/en/portal/dashboard",
+    key_hint: "Paste the Bearer Token. It reads public posts and profiles, but cannot post.",
+  },
+  {
+    id: "linkedin",
+    name: "LinkedIn",
+    base_url: "https://api.linkedin.com",
+    auth_in: "header",
+    auth_header: "Authorization",
+    auth_prefix: "Bearer ",
+    non_inheritable: true,
+    signup_url: "https://www.linkedin.com/developers/tools/oauth/token-generator",
+    key_hint: "This token lasts 60 days, then you need a new one.",
+  },
+  {
+    id: "pinterest",
+    name: "Pinterest",
+    base_url: "https://api.pinterest.com",
+    auth_in: "header",
+    auth_header: "Authorization",
+    auth_prefix: "Bearer ",
+    non_inheritable: true,
+    signup_url: "https://developers.pinterest.com/apps/",
+    key_hint: "This token lasts 30 days, then you need a new one.",
+  },
+  {
+    id: "tumblr",
+    name: "Tumblr",
+    base_url: "https://api.tumblr.com",
+    auth_in: "query",
+    auth_param: "api_key",
+    signup_url: "https://www.tumblr.com/oauth/apps",
+    key_hint: "Paste the OAuth Consumer Key. It reads public blogs, but cannot post.",
+  },
+  {
+    id: "buffer",
+    name: "Buffer",
+    base_url: "https://api.buffer.com",
+    auth_in: "header",
+    auth_header: "Authorization",
+    auth_prefix: "Bearer ",
+    non_inheritable: true,
+    signup_url: "https://developers.buffer.com/guides/authentication.html",
+  },
+  {
+    id: "ayrshare",
+    name: "Ayrshare",
+    base_url: "https://api.ayrshare.com",
+    auth_in: "header",
+    auth_header: "Authorization",
+    auth_prefix: "Bearer ",
+    non_inheritable: true,
+    signup_url: "https://app.ayrshare.com/",
+  },
+  {
+    id: "metricool",
+    name: "Metricool",
+    base_url: "https://app.metricool.com",
+    auth_in: "header",
+    auth_header: "X-Mc-Auth",
+    auth_prefix: "",
+    non_inheritable: true,
+    signup_url: "https://help.metricool.com/en/article/basic-guide-for-api-integration-abukgf/",
+  },
+
+  // Writing and newsletters
+  {
+    id: "devto",
+    name: "DEV Community (dev.to)",
+    base_url: "https://dev.to",
+    auth_in: "header",
+    auth_header: "api-key",
+    auth_prefix: "",
+    non_inheritable: true,
+    signup_url: "https://dev.to/settings/extensions",
+  },
+  {
+    id: "beehiiv",
+    name: "beehiiv",
+    base_url: "https://api.beehiiv.com",
+    auth_in: "header",
+    auth_header: "Authorization",
+    auth_prefix: "Bearer ",
+    non_inheritable: true,
+    signup_url: "https://developers.beehiiv.com/welcome/create-an-api-key",
+  },
+  {
+    id: "kit",
+    name: "Kit (ConvertKit)",
+    base_url: "https://api.kit.com",
+    auth_in: "header",
+    auth_header: "X-Kit-Api-Key",
+    auth_prefix: "",
+    non_inheritable: true,
+    signup_url: "https://app.kit.com/account_settings/developer_settings",
+  },
+  {
+    id: "notion",
+    name: "Notion",
+    base_url: "https://api.notion.com",
+    auth_in: "header",
+    auth_header: "Authorization",
+    auth_prefix: "Bearer ",
+    non_inheritable: true,
+    signup_url: "https://www.notion.so/developers/tokens",
+  },
+  {
+    id: "airtable",
+    name: "Airtable",
+    base_url: "https://api.airtable.com",
+    auth_in: "header",
+    auth_header: "Authorization",
+    auth_prefix: "Bearer ",
+    non_inheritable: true,
+    signup_url: "https://airtable.com/create/tokens",
+  },
+  {
+    id: "webflow",
+    name: "Webflow",
+    base_url: "https://api.webflow.com",
+    auth_in: "header",
+    auth_header: "Authorization",
+    auth_prefix: "Bearer ",
+    non_inheritable: true,
+    signup_url: "https://developers.webflow.com/data/reference/authentication/site-token",
+  },
+
+  // Podcasts
+  {
+    id: "transistor",
+    name: "Transistor.fm",
+    base_url: "https://api.transistor.fm",
+    auth_in: "header",
+    auth_header: "x-api-key",
+    auth_prefix: "",
+    non_inheritable: true,
+    signup_url: "https://dashboard.transistor.fm/account",
+  },
+  {
+    id: "buzzsprout",
+    name: "Buzzsprout",
+    base_url: "https://www.buzzsprout.com",
+    auth_in: "header",
+    auth_header: "Authorization",
+    auth_prefix: "Token token=",
+    non_inheritable: true,
+    signup_url: "https://github.com/buzzsprout/buzzsprout-api",
+  },
+  {
+    id: "listennotes",
+    name: "Listen Notes",
+    base_url: "https://listen-api.listennotes.com",
+    auth_in: "header",
+    auth_header: "X-ListenAPI-Key",
+    auth_prefix: "",
+    signup_url: "https://www.listennotes.com/api/",
+  },
+  {
+    id: "epidemic-sound",
+    name: "Epidemic Sound",
+    base_url: "https://api.epidemicsound.com",
+    auth_in: "header",
+    auth_header: "Authorization",
+    auth_prefix: "Bearer ",
+    signup_url: "https://developers.epidemicsound.com/",
+  },
+
+  // Video, voice and avatars
+  {
+    id: "submagic",
+    name: "Submagic",
+    base_url: "https://api.submagic.co",
+    auth_in: "header",
+    auth_header: "x-api-key",
+    auth_prefix: "",
+    non_inheritable: true,
+    signup_url: "https://app.submagic.co/",
+  },
+  {
+    id: "mirage-captions",
+    name: "Captions (Mirage)",
+    base_url: "https://api.mirage.app",
+    auth_in: "header",
+    auth_header: "x-api-key",
+    auth_prefix: "",
+    signup_url: "https://platform.mirage.app/",
+  },
+  {
+    id: "descript",
+    name: "Descript",
+    base_url: "https://descriptapi.com",
+    auth_in: "header",
+    auth_header: "Authorization",
+    auth_prefix: "Bearer ",
+    non_inheritable: true,
+    signup_url: "https://help.descript.com/developers",
+  },
+  {
+    id: "tavus",
+    name: "Tavus",
+    base_url: "https://tavusapi.com",
+    auth_in: "header",
+    auth_header: "x-api-key",
+    auth_prefix: "",
+    non_inheritable: true,
+    signup_url: "https://maker.tavus.io/dev",
+  },
+  {
+    id: "pika",
+    name: "Pika",
+    base_url: "https://api.dev.pika.art",
+    auth_in: "header",
+    auth_header: "X-API-Key",
+    auth_prefix: "",
+    signup_url: "https://dev.pika.art/keys",
+  },
+  {
+    id: "minimax",
+    name: "MiniMax (Hailuo)",
+    base_url: "https://api.minimax.io",
+    auth_in: "header",
+    auth_header: "Authorization",
+    auth_prefix: "Bearer ",
+    signup_url: "https://platform.minimax.io/user-center/basic-information/interface-key",
+  },
+  {
+    id: "cartesia",
+    name: "Cartesia",
+    base_url: "https://api.cartesia.ai",
+    auth_in: "header",
+    auth_header: "Authorization",
+    auth_prefix: "Bearer ",
+    signup_url: "https://play.cartesia.ai/keys",
+  },
+  {
+    id: "hume",
+    name: "Hume",
+    base_url: "https://api.cloud.hume.ai",
+    auth_in: "header",
+    auth_header: "X-Hume-Api-Key",
+    auth_prefix: "",
+    signup_url: "https://cloud.hume.ai/settings/organization/api-keys",
+  },
+  {
+    id: "resemble",
+    name: "Resemble AI",
+    base_url: "https://app.resemble.ai",
+    auth_in: "header",
+    auth_header: "Authorization",
+    auth_prefix: "Bearer ",
+    non_inheritable: true,
+    signup_url: "https://app.resemble.ai/hub/api",
+  },
+
+  // AI images and design
+  {
+    id: "fal",
+    name: "fal.ai",
+    base_url: "https://queue.fal.run",
+    auth_in: "header",
+    auth_header: "Authorization",
+    auth_prefix: "Key ",
+    signup_url: "https://fal.ai/dashboard/keys",
+  },
+  {
+    id: "ideogram",
+    name: "Ideogram",
+    base_url: "https://api.ideogram.ai",
+    auth_in: "header",
+    auth_header: "Api-Key",
+    auth_prefix: "",
+    signup_url: "https://developer.ideogram.ai/ideogram-api/api-setup",
+  },
+  {
+    id: "leonardo",
+    name: "Leonardo.ai",
+    base_url: "https://cloud.leonardo.ai",
+    auth_in: "header",
+    auth_header: "Authorization",
+    auth_prefix: "Bearer ",
+    signup_url: "https://app.leonardo.ai/api-access",
+  },
+  {
+    id: "flux",
+    name: "FLUX (Black Forest Labs)",
+    base_url: "https://api.bfl.ai",
+    auth_in: "header",
+    auth_header: "x-key",
+    auth_prefix: "",
+    signup_url: "https://dashboard.bfl.ai/",
+  },
+  {
+    id: "recraft",
+    name: "Recraft",
+    base_url: "https://external.api.recraft.ai",
+    auth_in: "header",
+    auth_header: "Authorization",
+    auth_prefix: "Bearer ",
+    signup_url: "https://www.recraft.ai/app/api/api-keys",
+  },
+  {
+    id: "krea",
+    name: "Krea",
+    base_url: "https://api.krea.ai",
+    auth_in: "header",
+    auth_header: "Authorization",
+    auth_prefix: "Bearer ",
+    signup_url: "https://www.krea.ai/app/api/keys",
+  },
+  {
+    id: "magnific",
+    name: "Magnific (Freepik)",
+    base_url: "https://api.magnific.com",
+    auth_in: "header",
+    auth_header: "x-magnific-api-key",
+    auth_prefix: "",
+    signup_url: "https://www.magnific.com/developers/dashboard/api-key",
+  },
+  {
+    id: "photoroom",
+    name: "Photoroom",
+    base_url: "https://image-api.photoroom.com",
+    auth_in: "header",
+    auth_header: "x-api-key",
+    auth_prefix: "",
+    signup_url: "https://app.photoroom.com/api-dashboard",
+  },
+  {
+    id: "figma",
+    name: "Figma",
+    base_url: "https://api.figma.com",
+    auth_in: "header",
+    auth_header: "X-Figma-Token",
+    auth_prefix: "",
+    non_inheritable: true,
+    signup_url: "https://www.figma.com/settings",
+  },
+  {
+    id: "google-fonts",
+    name: "Google Fonts",
+    base_url: "https://www.googleapis.com",
+    auth_in: "query",
+    auth_param: "key",
+    signup_url: "https://console.cloud.google.com/apis/credentials",
+  },
+
+  // AI models
+  {
+    id: "anthropic",
+    name: "Anthropic (Claude)",
+    base_url: "https://api.anthropic.com",
+    auth_in: "header",
+    auth_header: "x-api-key",
+    auth_prefix: "",
+    signup_url: "https://platform.claude.com/settings/keys",
+  },
+  {
+    id: "gemini",
+    name: "Google Gemini",
+    base_url: "https://generativelanguage.googleapis.com",
+    auth_in: "header",
+    auth_header: "x-goog-api-key",
+    auth_prefix: "",
+    signup_url: "https://aistudio.google.com/apikey",
+  },
+  {
+    id: "openrouter",
+    name: "OpenRouter",
+    base_url: "https://openrouter.ai",
+    auth_in: "header",
+    auth_header: "Authorization",
+    auth_prefix: "Bearer ",
+    signup_url: "https://openrouter.ai/keys",
+  },
+  {
+    id: "mistral",
+    name: "Mistral",
+    base_url: "https://api.mistral.ai",
+    auth_in: "header",
+    auth_header: "Authorization",
+    auth_prefix: "Bearer ",
+    signup_url: "https://console.mistral.ai/api-keys",
+  },
+  {
+    id: "groq",
+    name: "Groq",
+    base_url: "https://api.groq.com",
+    auth_in: "header",
+    auth_header: "Authorization",
+    auth_prefix: "Bearer ",
+    signup_url: "https://console.groq.com/keys",
+  },
+  {
+    id: "xai",
+    name: "xAI (Grok)",
+    base_url: "https://api.x.ai",
+    auth_in: "header",
+    auth_header: "Authorization",
+    auth_prefix: "Bearer ",
+    signup_url: "https://console.x.ai/",
+  },
+  {
+    id: "perplexity",
+    name: "Perplexity",
+    base_url: "https://api.perplexity.ai",
+    auth_in: "header",
+    auth_header: "Authorization",
+    auth_prefix: "Bearer ",
+    signup_url: "https://console.perplexity.ai/project/keys",
+  },
+  {
+    id: "huggingface",
+    name: "Hugging Face",
+    base_url: "https://huggingface.co",
+    auth_in: "header",
+    auth_header: "Authorization",
+    auth_prefix: "Bearer ",
+    non_inheritable: true,
+    signup_url: "https://huggingface.co/settings/tokens",
+  },
+  {
+    id: "huggingface-inference",
+    name: "Hugging Face Inference",
+    base_url: "https://router.huggingface.co",
+    auth_in: "header",
+    auth_header: "Authorization",
+    auth_prefix: "Bearer ",
+    signup_url: "https://huggingface.co/settings/tokens",
+  },
+
+  // Selling and links
+  {
+    id: "patreon",
+    name: "Patreon",
+    base_url: "https://www.patreon.com",
+    auth_in: "header",
+    auth_header: "Authorization",
+    auth_prefix: "Bearer ",
+    non_inheritable: true,
+    signup_url: "https://www.patreon.com/portal/registration/register-clients",
+    key_hint: "Paste the Creator's Access Token. It lasts about 30 days, then you need a new one.",
+  },
+  {
+    id: "etsy",
+    name: "Etsy",
+    base_url: "https://api.etsy.com",
+    auth_in: "header",
+    auth_header: "x-api-key",
+    auth_prefix: "",
+    signup_url: "https://www.etsy.com/developers/your-apps",
+    key_hint: "Paste KEYSTRING:SHARED_SECRET as one value. It reads public shops and listings.",
+  },
+  {
+    id: "printful",
+    name: "Printful",
+    base_url: "https://api.printful.com",
+    auth_in: "header",
+    auth_header: "Authorization",
+    auth_prefix: "Bearer ",
+    non_inheritable: true,
+    signup_url: "https://developers.printful.com/tokens/add-new-token",
+  },
+  {
+    id: "printify",
+    name: "Printify",
+    base_url: "https://api.printify.com",
+    auth_in: "header",
+    auth_header: "Authorization",
+    auth_prefix: "Bearer ",
+    non_inheritable: true,
+    signup_url: "https://developers.printify.com/",
+  },
+  {
+    id: "lemonsqueezy",
+    name: "Lemon Squeezy",
+    base_url: "https://api.lemonsqueezy.com",
+    auth_in: "header",
+    auth_header: "Authorization",
+    auth_prefix: "Bearer ",
+    non_inheritable: true,
+    signup_url: "https://app.lemonsqueezy.com/settings/api",
+  },
+  {
+    id: "polar",
+    name: "Polar",
+    base_url: "https://api.polar.sh",
+    auth_in: "header",
+    auth_header: "Authorization",
+    auth_prefix: "Bearer ",
+    non_inheritable: true,
+    signup_url: "https://polar.sh/to/dashboard/settings/access-tokens",
+  },
+  {
+    id: "payhip",
+    name: "Payhip",
+    base_url: "https://payhip.com",
+    auth_in: "header",
+    auth_header: "payhip-api-key",
+    auth_prefix: "",
+    non_inheritable: true,
+    signup_url: "https://payhip.com/api-reference",
+  },
+  {
+    id: "sellfy",
+    name: "Sellfy",
+    base_url: "https://api.sellfy.com",
+    auth_in: "header",
+    auth_header: "Authorization",
+    auth_prefix: "Bearer ",
+    non_inheritable: true,
+    signup_url: "https://api.sellfy.com/",
+  },
+  {
+    id: "bitly",
+    name: "Bitly",
+    base_url: "https://api-ssl.bitly.com",
+    auth_in: "header",
+    auth_header: "Authorization",
+    auth_prefix: "Bearer ",
+    non_inheritable: true,
+    signup_url: "https://dev.bitly.com/docs/getting-started/authentication",
+  },
+  {
+    id: "dub",
+    name: "Dub",
+    base_url: "https://api.dub.co",
+    auth_in: "header",
+    auth_header: "Authorization",
+    auth_prefix: "Bearer ",
+    non_inheritable: true,
+    signup_url: "https://app.dub.co/settings/tokens",
+  },
+  {
+    id: "typeform",
+    name: "Typeform",
+    base_url: "https://api.typeform.com",
+    auth_in: "header",
+    auth_header: "Authorization",
+    auth_prefix: "Bearer ",
+    non_inheritable: true,
+    signup_url: "https://www.typeform.com/developers/get-started/personal-access-token",
+  },
+  {
+    id: "calendly",
+    name: "Calendly",
+    base_url: "https://api.calendly.com",
+    auth_in: "header",
+    auth_header: "Authorization",
+    auth_prefix: "Bearer ",
+    non_inheritable: true,
+    signup_url: "https://developer.calendly.com/",
+  },
+  {
+    id: "cal-com",
+    name: "Cal.com",
+    base_url: "https://api.cal.com",
+    auth_in: "header",
+    auth_header: "Authorization",
+    auth_prefix: "Bearer ",
+    non_inheritable: true,
+    signup_url: "https://cal.com/docs/api-reference/v2/introduction",
+  },
+
+  // Game data, streaming and 3D
+  {
+    id: "riot-americas",
+    name: "Riot Games (Americas)",
+    base_url: "https://americas.api.riotgames.com",
+    auth_in: "header",
+    auth_header: "X-Riot-Token",
+    auth_prefix: "",
+    signup_url: "https://developer.riotgames.com/",
+    key_hint: "A development key stops working after 24 hours. Register a personal key for longer use.",
+  },
+  {
+    id: "riot-europe",
+    name: "Riot Games (Europe)",
+    base_url: "https://europe.api.riotgames.com",
+    auth_in: "header",
+    auth_header: "X-Riot-Token",
+    auth_prefix: "",
+    signup_url: "https://developer.riotgames.com/",
+    key_hint: "A development key stops working after 24 hours. Register a personal key for longer use.",
+  },
+  {
+    id: "riot-asia",
+    name: "Riot Games (Asia)",
+    base_url: "https://asia.api.riotgames.com",
+    auth_in: "header",
+    auth_header: "X-Riot-Token",
+    auth_prefix: "",
+    signup_url: "https://developer.riotgames.com/",
+    key_hint: "A development key stops working after 24 hours. Register a personal key for longer use.",
+  },
+  {
+    id: "opendota",
+    name: "OpenDota",
+    base_url: "https://api.opendota.com",
+    auth_in: "header",
+    auth_header: "Authorization",
+    auth_prefix: "Bearer ",
+    signup_url: "https://www.opendota.com/api-keys",
+  },
+  {
+    id: "fortnite-api",
+    name: "Fortnite-API.com",
+    base_url: "https://fortnite-api.com",
+    auth_in: "header",
+    auth_header: "Authorization",
+    auth_prefix: "",
+    signup_url: "https://dash.fortnite-api.com/",
+  },
+  {
+    id: "henrikdev",
+    name: "HenrikDev (Valorant)",
+    base_url: "https://api.henrikdev.xyz",
+    auth_in: "header",
+    auth_header: "Authorization",
+    auth_prefix: "",
+    signup_url: "https://api.henrikdev.xyz/dashboard/",
+  },
+  {
+    id: "guildwars2",
+    name: "Guild Wars 2",
+    base_url: "https://api.guildwars2.com",
+    auth_in: "header",
+    auth_header: "Authorization",
+    auth_prefix: "Bearer ",
+    signup_url: "https://account.arena.net/applications",
+  },
+  {
+    id: "ballchasing",
+    name: "Ballchasing (Rocket League)",
+    base_url: "https://ballchasing.com",
+    auth_in: "header",
+    auth_header: "Authorization",
+    auth_prefix: "",
+    non_inheritable: true,
+    signup_url: "https://ballchasing.com/upload",
+  },
+  {
+    id: "speedrun",
+    name: "speedrun.com",
+    base_url: "https://www.speedrun.com",
+    auth_in: "header",
+    auth_header: "X-API-Key",
+    auth_prefix: "",
+    non_inheritable: true,
+    signup_url: "https://www.speedrun.com/api/auth",
+  },
+  {
+    id: "retroachievements",
+    name: "RetroAchievements",
+    base_url: "https://retroachievements.org",
+    auth_in: "query",
+    auth_param: "y",
+    signup_url: "https://api-docs.retroachievements.org/getting-started",
+  },
+  {
+    id: "pandascore",
+    name: "PandaScore (Esports)",
+    base_url: "https://api.pandascore.co",
+    auth_in: "header",
+    auth_header: "Authorization",
+    auth_prefix: "Bearer ",
+    signup_url: "https://app.pandascore.co/",
+  },
+  {
+    id: "mobygames",
+    name: "MobyGames",
+    base_url: "https://api.mobygames.com",
+    auth_in: "query",
+    auth_param: "api_key",
+    signup_url: "https://www.mobygames.com/info/api/",
+  },
+  {
+    id: "boardgamegeek",
+    name: "BoardGameGeek",
+    base_url: "https://boardgamegeek.com",
+    auth_in: "header",
+    auth_header: "Authorization",
+    auth_prefix: "Bearer ",
+    signup_url: "https://boardgamegeek.com/applications",
+  },
+  {
+    id: "torn",
+    name: "Torn",
+    base_url: "https://api.torn.com",
+    auth_in: "header",
+    auth_header: "Authorization",
+    auth_prefix: "ApiKey ",
+    signup_url: "https://www.torn.com/api.html",
+  },
+  {
+    id: "openxbl",
+    name: "OpenXBL (Xbox)",
+    base_url: "https://api.xbl.io",
+    auth_in: "header",
+    auth_header: "X-Authorization",
+    auth_prefix: "",
+    non_inheritable: true,
+    signup_url: "https://xbl.io/",
+  },
+  {
+    id: "topgg",
+    name: "Top.gg",
+    base_url: "https://top.gg",
+    auth_in: "header",
+    auth_header: "Authorization",
+    auth_prefix: "Bearer ",
+    non_inheritable: true,
+    signup_url: "https://docs.top.gg/authentication",
+  },
+  {
+    id: "streamelements",
+    name: "StreamElements",
+    base_url: "https://api.streamelements.com",
+    auth_in: "header",
+    auth_header: "Authorization",
+    auth_prefix: "Bearer ",
+    non_inheritable: true,
+    signup_url: "https://streamelements.com/dashboard/account/channels",
+    key_hint: "Paste the JWT Token shown under Show secrets.",
+  },
+  {
+    id: "minecraft-uploads",
+    name: "CurseForge Uploads (Minecraft)",
+    base_url: "https://minecraft.curseforge.com",
+    auth_in: "header",
+    auth_header: "X-Api-Token",
+    auth_prefix: "",
+    non_inheritable: true,
+    signup_url: "https://authors.curseforge.com/#/settings/api-tokens",
+  },
+  {
+    id: "sketchfab",
+    name: "Sketchfab",
+    base_url: "https://api.sketchfab.com",
+    auth_in: "header",
+    auth_header: "Authorization",
+    auth_prefix: "Token ",
+    non_inheritable: true,
+    signup_url: "https://sketchfab.com/developers",
+  },
+  {
+    id: "meshy",
+    name: "Meshy",
+    base_url: "https://api.meshy.ai",
+    auth_in: "header",
+    auth_header: "Authorization",
+    auth_prefix: "Bearer ",
+    signup_url: "https://www.meshy.ai/developers/keys",
+  },
+  {
+    id: "tripo3d",
+    name: "Tripo3D",
+    base_url: "https://openapi.tripo3d.ai",
+    auth_in: "header",
+    auth_header: "Authorization",
+    auth_prefix: "Bearer ",
+    signup_url: "https://developers.tripo3d.ai/en/keys",
+  },
+  {
+    id: "inworld",
+    name: "Inworld",
+    base_url: "https://api.inworld.ai",
+    auth_in: "header",
+    auth_header: "Authorization",
+    auth_prefix: "Basic ",
+    signup_url: "https://platform.inworld.ai/api-keys",
+    key_hint: "Paste the Base64 key exactly as the portal copies it.",
+  },
+  {
+    id: "convai",
+    name: "Convai",
+    base_url: "https://api.convai.com",
+    auth_in: "header",
+    auth_header: "CONVAI-API-KEY",
+    auth_prefix: "",
+    signup_url: "https://docs.convai.com/api-docs",
+  },
+];
+
+validateCatalogue(DEFAULT_CATALOGUE);

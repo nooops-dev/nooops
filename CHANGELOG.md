@@ -1,0 +1,98 @@
+# Changelog
+
+All notable changes to NoOops Community Edition are documented in this file.
+
+## [Unreleased]
+
+### Added
+- "Allow new accounts" switch in **Settings > New accounts** for the owner of a self-hosted server. Turning it on asks for an authenticator code (migration `0031_invites_and_registration.sql`).
+- Invite-only sign-up for app.nooops.dev: single-use links that work for 14 days, 5 per account. Not used on self-hosted servers.
+- Admin page at `/admin` for app.nooops.dev: accounts, invites, suspending an account, and sign-up set to invite-only, open or closed. It opens only for sign-in emails named in the server's private settings, after a fresh authenticator code, and never shows keys or projects (migration `0032_site_admin.sql`). Every account there has a short account ID, also shown in **Settings > Personal**, to quote when asking for help.
+- Approval cards are redesigned and about half as tall: what is asked, the exact address, the device and the time left, with "Stop this device", "Deny" and "Approve" in one row. "View more" holds the rest, including what is sent.
+- The dashboard now follows one question per tab. **Vault**: what keys do I have? **Access** (was Security): who and what can use them? **Settings**: me, and how NoOops is set up. Everything about signing in, including the authenticator and recovery codes, is now in Settings, under Account and sign-in. Approval requests and approval rules are separate pages. Menu names and page titles always match, and phones get one page picker instead of a row of tabs.
+- 86 more ready-to-use services for creators and games, including Facebook, Instagram, Threads, WhatsApp, X, LinkedIn, Pinterest, Patreon, Etsy, Notion, Figma, Claude, Gemini and Riot Games. Built-in services now show where to get the key, and a hint where keys are easy to mix up.
+- 49 ready-to-use services for games, music, video, images and creator shops, including itch.io, Steam, Twitch, YouTube, Vimeo, TMDB, Last.fm, Discogs, Unsplash and Gumroad. The service list is now alphabetical.
+- Clear button for the "Provider returned 401" warning on a key. The warning returns if the provider rejects the key again.
+- "Keep me signed in on this device" at sign-in (off by default): up to 30 days, or 7 days without use. Without it, sessions keep the 12-hour and 4-hour idle limits.
+- Sign-up saves when the owner agreed to the terms and which versions (migration `0030_remember_and_terms.sql`).
+
+### Changed
+- On Cloudflare, plain `http://` addresses now redirect to `https://`, and requests that send data over `http://` are refused.
+- The "Page not found" page uses the NoOops design, with a raccoon to catch.
+- "Stop this device" on approval cards is now a button instead of a text link.
+- The dashboard labels the Android approver app as coming soon.
+- Empty lists for approvals and SSH hosts show the icon beside the heading instead of above it.
+
+### Fixed
+- Self-hosted servers closed registration before the first owner could finish the authenticator step, so sign-up ended with "Registrations are closed".
+- The last sign-up step in the dashboard did not send the password, so new accounts could not be finished.
+- People who left sign-up before setting up their authenticator can continue with the same email and password instead of being stuck.
+- On servers without email, the sign-up screen says that the code is in the server log.
+
+### Removed
+- The nooops.dev newsletter signup API and its tables (migration `0029_remove_newsletter.sql`). It now belongs to the nooops.dev website, so self-hosted servers no longer carry it.
+
+## [0.1.13] - 2026-12-23
+
+### Added
+- Dashboard flow for pairing the Android approver app (Security > Approvals > Phone approval), also on servers without Web Push keys.
+- Encrypted notifications for the Android approver app through UnifiedPush, and `DELETE /api/approvers/pending` to turn away a phone waiting to be confirmed without removing the one in use.
+- Native Android approver backend support (migration `0027_native_approvers.sql`): pair codes, bearer token auth (`nooops_apv_`), and raw/DER ES256 signature verification.
+- `DELETE /api/repos/:id` for removing empty repositories that are no longer on GitHub, plus hover/focus delete button in the scope tree.
+- `CHANGELOG.md`.
+
+### Fixed
+- Replacing an approver phone with another web app phone can now be finished: the new phone offers the final test, and other browsers show what is left to do.
+
+### Changed
+- Improved GitHub App org reconciliation so non-personal orgs omitted by an installation token are reconciled cleanly.
+- Updated `SECURITY.md` with response targets, current `https://app.nooops.dev` scope, and active GitHub private vulnerability reporting link.
+
+### Security
+- Hardened dashboard and phone UI against Unicode/bidi display spoofing (`sanitizeSingleLineText` / `sanitizeDisplayText`), added transparent 15-minute pattern grant scope/host/prefix consent, least-privilege pairing defaults (`Developer` preset, 24h SSH knock TTL), `.nps` backup passphrase entropy floor, 30-second clipboard auto-clear on sensitive values, immediate URL token/code stripping, 10 MB restore upload cap, and TOTP step-up prompts for secret key replacement, revoke-all devices, GitHub disconnect/PAT sync, and email verification confirmation.
+- Hardened CI workflows (`persist-credentials: false`, explicit `GITHUB_TOKEN` push header, job timeouts, concurrency, `npm audit --omit=dev --audit-level=high`, Dependabot), read-only root-owned Docker runtime (`Dockerfile`, `docker-compose.yml`, `.dockerignore`), Linux `.deb`/RPM/Arch packaging (`nodejs >= 22`, MIT copyright/docs, `remove` vs `purge` separation, `trusted-root.json` version upgrade sync), reproducible build + `SHA256SUMS`/version parity verification, workspace/license CycloneDX SBOM generation, and secret key scanning.
+
+### Fixed
+- Linux daemon `install.sh`: fresh installs and `--upgrade` failed because inline Node.js steps skipped their first argument. `--upgrade` now also checks that the daemon restarted and turns signed auto-updates on.
+
+## [0.1.12] - 2026-12-22
+
+### Changed
+- Fresh signed CLI and Linux daemon release with new build provenance. No functional changes since 0.1.11.
+
+## [0.1.10] - 2026-12-20
+
+### Added
+- `nooops ssh host` (alias `nooops ssh register`) for 1-command Linux and Windows SSH host enrollment from the CLI, plus interactive menu option.
+- Unified **Security -> Devices & Hosts** panel with a single auto-detecting approval code box (`device`, `ssh`, and `ssh_host`).
+- `nooops ssh discover` to scan existing `~/.ssh/config` and `known_hosts` entries.
+- Automatic GitHub repo scope detection (`detectGitScope` / `resolveAutoScope`), including bare+worktree layouts.
+- Push notifications for SSH knock and host enrollment requests.
+
+### Security
+- Remediated all 25 findings from the SSH Knock, host scripts, CLI, and UI security audit (migration `0026_ssh_audit_fixes.sql`).
+- Hardened Linux (`/ssh-host.sh`) and Windows (`/ssh-host.ps1`) host sync scripts, multi-tenant push isolation, and CLI validation.
+- Split 2-of-3 TUF release signing across `cli-release-1` and `cli-release-2` GitHub environments with `actions/attest-build-provenance`.
+
+### Fixed
+- Full UI/UX, design system, contrast, accessibility, and responsive layout sweep across all dashboard tabs, modals, and badges (eliminated wrapped buttons and badges across 70 viewport checks).
+
+## [0.1.9] - 2026-12-20
+
+### Added
+- 1-command Linux and Windows SSH host auto-enrollment (`0025_ssh_host_enroll.sql`) with editable approval screen and host settings.
+- SSH host lockdown kill switch (`0024_ssh_lockdown.sql`), Strict Mode, and kick-on-revoke support.
+
+## [0.1.8] - 2026-12-20
+
+### Added
+- **NoOops SSH Knock** (`0023_ssh_hosts.sql`) for phone-approved ephemeral SSH access.
+- Interactive 4-step `nooops connect` wizard and grouped interactive menu when running bare `nooops`.
+
+## [0.1.7] - 2026-12-20
+
+### Added
+- Initial public Community Edition release (AGPL-3.0, MIT for `cli/` and `daemon/`).
+- Standalone self-hosted Docker + SQLite runtime (zero Cloudflare Workers, D1, or Resend required).
+- Configurable scope-change TOTP grace window, safe removed-repo lifecycle, and Notification Bell (`0022_ux_polish.sql`).
+- Reproducible CLI builds, CycloneDX SBOM, and SHA-pinned GitHub Actions workflows.
