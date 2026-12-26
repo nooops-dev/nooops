@@ -1,0 +1,44 @@
+name: Bug Report
+description: Report a bug in the Vault, Proxy, CLI, Linux Daemon, or Docker self-hosted runtime
+labels: ["bug"]
+body:
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component
+      options:
+        - CLI (`nooops`)
+        - Linux Daemon (`nooopsd`)
+        - Vault UI / Dashboard
+        - Proxy / Worker API
+        - Self-Hosting (Docker / Node + SQLite)
+        - Documentation
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: A clear, concise description of the bug.
+      placeholder: Describe what you expected vs. what actually happened.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Run `...`
+        2. Observe `...`
+  - type: input
+    id: env
+    attributes:
+      label: Environment
+      placeholder: "e.g., CLI v0.1.7, Ubuntu 24.04 / Docker / Cloudflare Workers"
+  - type: checkboxes
+    id: security
+    attributes:
+      label: Security check
+      options:
+        - label: This is NOT a security vulnerability (report vulnerabilities privately via the Security tab or security@nooops.dev).
+          required: true

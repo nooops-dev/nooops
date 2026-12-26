@@ -1,0 +1,24 @@
+{
+  "name": "@nooops/cli",
+  "version": "0.1.14",
+  "license": "MIT",
+  "private": true,
+  "type": "module",
+  "bin": {
+    "nooops": "./dist/index.js"
+  },
+  "scripts": {
+    "build": "tsc && esbuild src/index.ts --bundle --platform=node --format=esm --outfile=../ui/public/cli.mjs",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@nooops/shared": "0.1.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.2",
+    "esbuild": "^0.28.2",
+    "typescript": "^5.7.2",
+    "vitest": "^5.1.2"
+  }
+}

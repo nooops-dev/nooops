@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Report a Security Vulnerability (Private)
+    url: https://github.com/nooops-dev/nooops/security/advisories/new
+    about: Please report security issues privately - never open a public issue.
+  - name: Q&A, Ideas & Self-Hosting Show-and-Tell
+    url: https://github.com/nooops-dev/nooops/discussions
+    about: Ask questions, share your Docker / TrueNAS / Tailscale setup, or discuss ideas.
+  - name: Documentation & Guides
+    url: https://nooops.dev/docs
+    about: Quickstart guides, security architecture, and CLI reference.

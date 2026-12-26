@@ -1,0 +1,12 @@
+[Unit]
+Description=NoOops Privilege-Separated Agent Socket
+
+[Socket]
+ListenStream=/run/nooops/nooopsd.sock
+SocketUser=nooops
+SocketGroup=__NOOOPS_CLIENT_GROUP__
+SocketMode=0660
+DirectoryMode=0750
+
+[Install]
+WantedBy=sockets.target

@@ -1,0 +1,11 @@
+[Unit]
+Description=Watch NoOops staging metadata for verified daemon promotion
+
+[Path]
+PathChanged=/var/lib/nooops-staging/timestamp.json
+Unit=nooops-promote.service
+TriggerLimitIntervalSec=60s
+TriggerLimitBurst=5
+
+[Install]
+WantedBy=multi-user.target
