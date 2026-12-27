@@ -1,0 +1,15 @@
+/target
+**/node_modules
+**/dist
+.env
+.env.*
+*.nooops-backup
+*.nps
+*.db
+*.db-wal
+*.db-shm
+master.key
+.DS_Store
+
+# Local-only identity patterns for scripts/check-identity.sh (never commit)
+.identity-patterns

@@ -1,0 +1,28 @@
+name: Feature or API Service Request
+description: Suggest a new built-in API service, CLI improvement, or self-hosting enhancement
+labels: ["enhancement"]
+body:
+  - type: dropdown
+    id: kind
+    attributes:
+      label: Request type
+      options:
+        - New built-in API service (e.g., Linear, Vercel, Slack...)
+        - CLI / MCP / Agent integration
+        - Self-hosting (Docker / TrueNAS / Kubernetes / Tailscale)
+        - Dashboard UX / Security control
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: summary
+    attributes:
+      label: What would you like to see?
+      description: Describe the use case and why it helps your workflow.
+    validations:
+      required: true
+  - type: textarea
+    id: details
+    attributes:
+      label: Additional details (optional)
+      placeholder: "For a new API service: official docs URL, base HTTPS URL, and auth header format (e.g. Authorization: Bearer)."
