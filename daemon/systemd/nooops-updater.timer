@@ -1,0 +1,11 @@
+[Unit]
+Description=Periodic NoOops Release Staging Timer
+
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec=6h
+RandomizedDelaySec=15m
+Persistent=true
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,32 @@
+[Unit]
+Description=Verify and promote staged NoOops daemon releases
+After=local-fs.target
+
+[Service]
+Type=oneshot
+ExecStart=__NODE_BIN__ /usr/local/lib/nooops/launcher.mjs --promote --restart-service nooopsd.service
+
+NoNewPrivileges=yes
+CapabilityBoundingSet=CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectProc=invisible
+ProcSubset=pid
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+LockPersonality=yes
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+RestrictAddressFamilies=AF_UNIX
+ReadOnlyPaths=/etc/nooops /var/lib/nooops-staging
+ReadWritePaths=/usr/local/lib/nooops /var/lib/nooops-launcher
+UMask=0022
+TimeoutStartSec=60s
+MemoryMax=256M
