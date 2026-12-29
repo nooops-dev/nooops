@@ -7,7 +7,9 @@ import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const CRED_FILE_FORMAT = "nooopsd-cred-v1";
+const CRED_FILE_FORMAT_V2 = "nooopsd-cred-v2";
 const CRED_AAD = Buffer.from("nooopsd-cred-v1", "utf8");
+const STRICT_URL_HOST_RE = /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*|\[[0-9a-f:]+\])$/i;
 const DEFAULT_SOCKET_PATH = "/run/nooops/nooopsd.sock";
 const DEFAULT_STATE_DIR = "/var/lib/nooops";
 const DEFAULT_CONFIG_PATH = "/etc/nooops/config.json";
@@ -44,6 +46,9 @@ export function normalizeTrustedServerUrl(raw) {
     throw new Error("Server URL must not contain query parameters or fragments.");
   }
   const host = parsed.hostname.toLowerCase();
+  if (!STRICT_URL_HOST_RE.test(host)) {
+    throw new Error(`Invalid server URL hostname: "${raw}"`);
+  }
   const isLoopback = host === "localhost" || host === "127.0.0.1" || host === "::1" || host === "[::1]";
   if (parsed.protocol !== "https:" && !(parsed.protocol === "http:" && isLoopback)) {
     throw new Error(`Insecure server URL "${raw}". HTTPS is required (except for localhost).`);
@@ -257,16 +262,30 @@ function resolveIdentityKeypair(opts, stateDir) {
   if (typeof opts.identityKeyPem === "string" && opts.identityKeyPem.trim()) {
     rawPem = opts.identityKeyPem;
   } else {
-    const candidate = opts.identityKeyFile ?? path.join(stateDir, "daemon-id.key");
-    try {
-      if (candidate && fs.existsSync(candidate)) {
-        const st = fs.lstatSync(candidate);
-        if (!st.isSymbolicLink() && st.isFile()) {
-          rawPem = fs.readFileSync(candidate, "utf8");
+    const credDir = opts.credentialsDirectory ?? process.env.CREDENTIALS_DIRECTORY;
+    const candidates = [
+      opts.identityKeyFile,
+      process.env.NOOOPS_DAEMON_ID_KEY_FILE,
+      credDir ? path.join(credDir, "nooops-daemon-id-key") : null,
+      path.join(stateDir, "daemon-id.key"),
+    ].filter(Boolean);
+    for (const candidate of candidates) {
+      try {
+        if (!candidate || !fs.existsSync(candidate)) continue;
+        const flags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0);
+        const fd = fs.openSync(candidate, flags);
+        try {
+          const st = fs.fstatSync(fd);
+          if (st.isFile() && st.size > 0 && st.size <= 16384) {
+            rawPem = fs.readFileSync(fd, "utf8");
+            break;
+          }
+        } finally {
+          fs.closeSync(fd);
         }
+      } catch {
+        continue;
       }
-    } catch {
-      rawPem = null;
     }
   }
   if (!rawPem) return { privateKey: null, publicKeyPem: null };
@@ -281,15 +300,27 @@ function resolveIdentityKeypair(opts, stateDir) {
   return { privateKey, publicKeyPem };
 }
 
-function encryptCredentials(masterKey, payload) {
+function credAadV2(cfg) {
+  const hasBinding = cfg && (cfg.allowedUid !== undefined || (typeof cfg.allowedUser === "string" && cfg.allowedUser.length > 0));
+  if (!hasBinding) return null;
+  const uidPart = cfg.allowedUid !== undefined ? String(cfg.allowedUid) : "";
+  const userPart = typeof cfg.allowedUser === "string" ? cfg.allowedUser : "";
+  return Buffer.from(`nooopsd-cred-v2|uid:${uidPart}|user:${userPart}`, "utf8");
+}
+
+function encryptCredentials(masterKey, payload, cfg = null) {
   const iv = crypto.randomBytes(12);
   const cipher = crypto.createCipheriv("aes-256-gcm", masterKey, iv);
-  cipher.setAAD(CRED_AAD);
-  const pt = Buffer.from(JSON.stringify(payload), "utf8");
+  const boundAad = credAadV2(cfg);
+  cipher.setAAD(boundAad ?? CRED_AAD);
+  const sealedPayload = boundAad && cfg?.allowedUid !== undefined
+    ? { ...payload, boundUid: Number(cfg.allowedUid) }
+    : payload;
+  const pt = Buffer.from(JSON.stringify(sealedPayload), "utf8");
   const ct = Buffer.concat([cipher.update(pt), cipher.final()]);
   const tag = cipher.getAuthTag();
   return {
-    format: CRED_FILE_FORMAT,
+    format: boundAad ? CRED_FILE_FORMAT_V2 : CRED_FILE_FORMAT,
     alg: "aes-256-gcm",
     iv_b64: iv.toString("base64"),
     tag_b64: tag.toString("base64"),
@@ -297,15 +328,26 @@ function encryptCredentials(masterKey, payload) {
   };
 }
 
-function decryptCredentials(masterKey, envelope) {
-  if (!envelope || envelope.format !== CRED_FILE_FORMAT || envelope.alg !== "aes-256-gcm") {
+function decryptCredentials(masterKey, envelope, cfg = null) {
+  if (!envelope || envelope.alg !== "aes-256-gcm") {
+    throw new Error("Unsupported encrypted daemon credentials format.");
+  }
+  if (envelope.format !== CRED_FILE_FORMAT && envelope.format !== CRED_FILE_FORMAT_V2) {
     throw new Error("Unsupported encrypted daemon credentials format.");
   }
   const iv = Buffer.from(envelope.iv_b64, "base64");
   const tag = Buffer.from(envelope.tag_b64, "base64");
   const ct = Buffer.from(envelope.ciphertext_b64, "base64");
   const decipher = crypto.createDecipheriv("aes-256-gcm", masterKey, iv);
-  decipher.setAAD(CRED_AAD);
+  if (envelope.format === CRED_FILE_FORMAT_V2) {
+    const boundAad = credAadV2(cfg);
+    if (!boundAad) {
+      throw new Error("Daemon credential binding mismatch.");
+    }
+    decipher.setAAD(boundAad);
+  } else {
+    decipher.setAAD(CRED_AAD);
+  }
   decipher.setAuthTag(tag);
   const pt = Buffer.concat([decipher.update(ct), decipher.final()]).toString("utf8");
   const parsed = JSON.parse(pt);
@@ -317,6 +359,13 @@ function decryptCredentials(masterKey, envelope) {
     !parsed.deviceToken
   ) {
     throw new Error("Decrypted daemon credential payload is malformed.");
+  }
+  if (
+    parsed.boundUid !== undefined &&
+    cfg?.allowedUid !== undefined &&
+    Number(parsed.boundUid) !== Number(cfg.allowedUid)
+  ) {
+    throw new Error("Daemon credential UID binding mismatch.");
   }
   parsed.serverUrl = normalizeTrustedServerUrl(parsed.serverUrl);
   parsed.scopes = Array.isArray(parsed.scopes) ? parsed.scopes.map(String) : [];
@@ -470,7 +519,7 @@ export async function createNooopsDaemon(opts = {}) {
   function readCreds() {
     if (!fs.existsSync(credPath)) return null;
     const raw = JSON.parse(fs.readFileSync(credPath, "utf8"));
-    return decryptCredentials(masterKey, raw);
+    return decryptCredentials(masterKey, raw, cfg);
   }
 
   function readCredsSafe() {
@@ -491,7 +540,7 @@ export async function createNooopsDaemon(opts = {}) {
       scopes: Array.isArray(payload.scopes) ? payload.scopes.map(String) : [],
       expiresAt: typeof payload.expiresAt === "number" ? payload.expiresAt : null,
     };
-    const envelope = encryptCredentials(masterKey, cleanPayload);
+    const envelope = encryptCredentials(masterKey, cleanPayload, cfg);
     const tmp = `${credPath}.tmp.${process.pid}.${crypto.randomBytes(4).toString("hex")}`;
     try {
       fs.writeFileSync(tmp, JSON.stringify(envelope, null, 2), { mode: 0o600 });
@@ -731,7 +780,7 @@ export async function createNooopsDaemon(opts = {}) {
 
   async function handleRpc(op, params = {}) {
     if (op === "health") {
-      return { running: true, protectionMode, version: "0.1.16", openFaceSigning: true };
+      return { running: true, protectionMode, version: "0.1.17", openFaceSigning: true };
     }
 
     if (op === "identify") {
@@ -793,7 +842,8 @@ export async function createNooopsDaemon(opts = {}) {
             `Trusted server mismatch: daemon is bound to "${existing.serverUrl}". Changing server requires explicit re-pairing.`,
           );
         }
-      } else if (allowedServerUrlSet && !allowedServerUrlSet.has(serverUrl)) {
+      }
+      if (allowedServerUrlSet && !allowedServerUrlSet.has(serverUrl)) {
         if (!verifyAdminToken(adminToken, params.adminToken)) {
           throw new Error(
             `Pairing nooopsd to non-allowlisted server "${serverUrl}" requires root authorization (/etc/nooops/admin.token); run with sudo.`,
@@ -979,6 +1029,11 @@ export async function createNooopsDaemon(opts = {}) {
     }
 
     activeRpcSockets.add(socket);
+    socket.setTimeout(opts.rpcIdleTimeoutMs ?? 30_000, () => {
+      if (queue.length === 0 && !processing) {
+        socket.destroy();
+      }
+    });
     socket.on("close", () => {
       lastActivity = Date.now();
       activeRpcSockets.delete(socket);
