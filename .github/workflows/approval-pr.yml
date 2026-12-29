@@ -1,0 +1,27 @@
+name: Rehearse release approval
+on:
+  pull_request:
+    types: [opened]
+    branches: [main]
+    paths: ['.github/workflows/approval-pr.yml']
+
+permissions: {}
+
+jobs:
+  approval:
+    if: >-
+      github.repository == 'nooops-dev/nooops' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.head_ref == 'ci/signing-approval-rehearsal' &&
+      github.event.pull_request.draft &&
+      github.actor == 'nooops-ci-bot[bot]' &&
+      github.triggering_actor == 'nooops-ci-bot[bot]' &&
+      github.run_attempt == 1
+    environment:
+      name: signing-approval-rehearsal
+      deployment: false
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Confirm the test gate passed
+        run: echo "Rehearsal complete. No release was created."
