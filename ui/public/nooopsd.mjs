@@ -780,7 +780,7 @@ export async function createNooopsDaemon(opts = {}) {
 
   async function handleRpc(op, params = {}) {
     if (op === "health") {
-      return { running: true, protectionMode, version: "0.1.17", openFaceSigning: true };
+      return { running: true, protectionMode, version: "0.1.18", openFaceSigning: true };
     }
 
     if (op === "identify") {

@@ -5,6 +5,33 @@ import * as fs8 from "node:fs";
 import * as os5 from "node:os";
 import * as path8 from "node:path";
 import * as readline2 from "node:readline/promises";
+
+// src/openface.ts
+import { createPublicKey, verify } from "node:crypto";
+function verifyWitnessResponse(result, keyId, witness, digest) {
+  if (result?.preset !== "openface-witness" || result.key_id !== keyId || result.digest_hex !== digest || result.witness_id !== witness) {
+    throw new Error("Unexpected OpenFace signing response.");
+  }
+  const { public_key_hex, signed_at, signature_hex, signature_v2_hex } = result;
+  if (!signature_hex || !signature_v2_hex) {
+    throw new Error("OpenFace requires v1 and v2 signatures. Use a dedicated key created with OpenFace compatibility enabled.");
+  }
+  if (typeof public_key_hex !== "string" || !/^[a-f0-9]{64}$/.test(public_key_hex) || typeof signed_at !== "string" || !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/.test(signed_at) || !Number.isFinite(Date.parse(signed_at)) || new Date(signed_at).toISOString() !== signed_at.replace("Z", ".000Z") || typeof signature_hex !== "string" || !/^[a-f0-9]{128}$/.test(signature_hex) || typeof signature_v2_hex !== "string" || !/^[a-f0-9]{128}$/.test(signature_v2_hex)) {
+    throw new Error("Malformed OpenFace signing response.");
+  }
+  const key = createPublicKey({ format: "jwk", key: {
+    kty: "OKP",
+    crv: "Ed25519",
+    x: Buffer.from(public_key_hex, "hex").toString("base64url")
+  } });
+  const message = ["openface-witness-v2", witness, signed_at, digest].join("\n");
+  if (!verify(null, Buffer.from(digest, "hex"), key, Buffer.from(signature_hex, "hex")) || !verify(null, Buffer.from(message), key, Buffer.from(signature_v2_hex, "hex"))) {
+    throw new Error("OpenFace signature verification failed.");
+  }
+  return { witness_id: witness, public_key_hex, signed_at, signature_hex, signature_v2_hex };
+}
+
+// src/index.ts
 import * as crypto8 from "node:crypto";
 import { webcrypto } from "node:crypto";
 
@@ -3296,7 +3323,7 @@ function verifyDaemonSocketSafety(socketPath, opts) {
   }
 }
 var CALL_TIMEOUT_MS = 7e4;
-var SLOW_CALL_OPS = /* @__PURE__ */ new Set(["call"]);
+var SLOW_CALL_OPS = /* @__PURE__ */ new Set(["call", "sign_openface"]);
 function daemonTimeoutMessage(op) {
   if (SLOW_CALL_OPS.has(op)) {
     return "NoOops did not answer in time. The request may be waiting for the account owner's approval. Do not try another route. Ask the user, then retry this exact same request.";
@@ -4357,7 +4384,7 @@ function verifyReleaseBundle(opts) {
 }
 
 // src/updater.ts
-var CLI_VERSION = "0.1.17";
+var CLI_VERSION = "0.1.18";
 var DEFAULT_RELEASE_ORIGIN = "https://nooops.dev";
 var DEFAULT_BACKGROUND_TIMEOUT_MS = 1500;
 var DEFAULT_EXPLICIT_TIMEOUT_MS = 1e4;
@@ -8365,6 +8392,7 @@ ${intro}
   }
   if (signingKeyId) {
     const env = opts?.env ?? process.env;
+    writeErr("  OpenFace requires a dedicated key with v1 + v2 compatibility enabled.\n");
     if (forcePassphrase) throw new Error("OpenFace needs noninteractive credential storage.");
     if (!keychainOnly && env.NOOOPS_KEYCHAIN_ONLY !== "1") {
       const socket = resolveDaemonSocketPath(env, opts?.daemonSocketPath);
@@ -9201,7 +9229,7 @@ ${lines.join("\n")}` : lines.join("\n");
   const sections = {
     openface: [
       theme.bold(theme.bright("OpenFace Witness")),
-      cmdRow("nooops connect --openface-key ID", "Pair one signing key from the Vault"),
+      cmdRow("nooops connect --openface-key ID", "Pair a dedicated key with OpenFace compatibility (v1 + v2)"),
       cmdRow("nooops sign openface ID", "Read an OpenFace signing request from stdin")
     ],
     device: [
@@ -9668,16 +9696,12 @@ async function signOpenFace(args) {
       method: "POST",
       headers: { authorization: `Bearer ${session.deviceToken}`, "content-type": "application/json" },
       body: JSON.stringify({ digest_hex: digest }),
-      signal: AbortSignal.timeout(2e4)
+      signal: AbortSignal.timeout(65e3)
     }, { redactToken: session.deviceToken, rejectRedirects: true });
     if (!response.ok) throw new Error(`OpenFace signing failed (HTTP ${response.status}).`);
     result = await response.json();
   }
-  if (result?.preset !== "openface-witness" || result.key_id !== keyId || result.digest_hex !== digest || result.witness_id !== request.witness_id) {
-    throw new Error("Unexpected OpenFace signing response.");
-  }
-  const { witness_id, public_key_hex, signed_at, signature_hex, signature_v2_hex } = result;
-  console.log(JSON.stringify({ witness_id, public_key_hex, signed_at, signature_hex, signature_v2_hex }));
+  console.log(JSON.stringify(verifyWitnessResponse(result, keyId, request.witness_id, digest)));
 }
 async function main() {
   const [cmd, ...args] = process.argv.slice(2);
