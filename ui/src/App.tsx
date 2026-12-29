@@ -7208,9 +7208,9 @@ export default function App() {
                       );
                     })()}
 
-                    <section className="space-y-1.5">
+                    <section className="@container space-y-1.5">
                       <div className="text-sm font-semibold">How long should SSH access last?</div>
-                      <div className="glass-well rounded-lg p-1.5 flex flex-wrap gap-1.5">
+                      <div className="glass-well rounded-lg p-1.5 grid gap-1.5 grid-cols-3 @min-[28rem]:grid-cols-4">
                         {[
                           ["24h", 24 * 3600],
                           ["7d", 7 * 86400],
@@ -7222,7 +7222,7 @@ export default function App() {
                             key={String(label)}
                             aria-pressed={sshTtlSeconds === secs}
                             onClick={() => setSshTtlSeconds(secs as number | null)}
-                            className={`flex-1 px-2.5 py-2 rounded-sm text-xs border transition whitespace-nowrap ${
+                            className={`min-h-11 min-w-0 px-2 py-2 rounded-sm text-xs border transition wrap-anywhere last:col-span-full @min-[28rem]:last:col-span-1 ${
                               sshTtlSeconds === secs
                                 ? "bg-[#222B33] border-[#4BE277] text-[#4BE277]"
                                 : "border-transparent text-[#A3ACB6] hover:bg-[#182028]"
@@ -7312,9 +7312,9 @@ export default function App() {
                   </div>
                 </section>
 
-                <section className="space-y-1.5">
+                <section className="@container space-y-1.5">
                   <div className="text-sm font-semibold">How long should it stay paired?</div>
-                  <div className="glass-well rounded-lg p-1.5 flex flex-wrap gap-1.5">
+                  <div className="glass-well rounded-lg p-1.5 grid gap-1.5 grid-cols-4 @min-[34rem]:grid-cols-5">
                     {[
                       ["2h", 2 * 3600],
                       ["8h", 8 * 3600],
@@ -7327,7 +7327,7 @@ export default function App() {
                         key={String(label)}
                         aria-pressed={ttlSeconds === secs}
                         onClick={() => setTtlSeconds(secs as number | null)}
-                        className={`flex-1 px-2.5 py-2 rounded-sm text-xs border transition whitespace-nowrap ${
+                        className={`min-h-11 min-w-0 px-2 py-2 rounded-sm text-xs border transition wrap-anywhere last:col-span-full @min-[34rem]:last:col-span-1 ${
                           ttlSeconds === secs
                             ? "bg-[#222B33] border-[#4BE277] text-[#4BE277]"
                             : "border-transparent text-[#A3ACB6] hover:bg-[#182028]"
@@ -7339,10 +7339,10 @@ export default function App() {
                   </div>
                 </section>
 
-                <section className="space-y-1.5">
+                <section className="@container space-y-1.5">
                   <div className="text-sm font-semibold">Call cap (optional)</div>
                   <p className="text-xs text-[#A3ACB6]">This limits requests. Your provider may charge different amounts for each one.</p>
-                  <div className="glass-well rounded-lg p-1.5 flex flex-wrap gap-1.5">
+                  <div className="glass-well rounded-lg p-1.5 grid gap-1.5 grid-cols-2 @min-[34rem]:grid-cols-5">
                     {[
                       ["Unlimited", null],
                       ["50 calls", 50],
@@ -7355,7 +7355,7 @@ export default function App() {
                         key={String(label)}
                         aria-pressed={approveMaxCalls === cap}
                         onClick={() => setApproveMaxCalls(cap as number | null)}
-                        className={`flex-1 px-2.5 py-2 rounded-lg text-xs border transition whitespace-nowrap ${
+                        className={`min-h-11 min-w-0 px-2 py-2 rounded-lg text-xs border transition wrap-anywhere first:col-span-full @min-[34rem]:first:col-span-1 ${
                           approveMaxCalls === cap
                             ? "bg-[#222B33] border-[#4BE277] text-[#4BE277]"
                             : "border-transparent text-[#A3ACB6] hover:bg-[#182028]"
@@ -7367,10 +7367,10 @@ export default function App() {
                   </div>
                 </section>
 
-                <section className="space-y-1.5">
+                <section className="@container space-y-1.5">
                   <div className="text-sm font-semibold">Policy preset</div>
                   <p className="text-xs text-[#A3ACB6]">Control which HTTP methods this device can send through the proxy.</p>
-                  <div className="glass-well rounded-lg p-1.5 flex flex-wrap gap-1.5">
+                  <div className="glass-well rounded-lg p-1.5 grid gap-1.5 grid-cols-1 @min-[32rem]:grid-cols-3">
                     {([
                       ["developer", "Developer (no DELETE)"],
                       ["read-only", "Read-only (GET only)"],
@@ -7381,7 +7381,7 @@ export default function App() {
                         key={val}
                         aria-pressed={approvePolicyPreset === val}
                         onClick={() => setApprovePolicyPreset(val)}
-                        className={`flex-1 px-2.5 py-2 rounded-lg text-xs border transition whitespace-nowrap ${
+                        className={`min-h-11 min-w-0 px-2 py-2 rounded-lg text-xs border transition wrap-anywhere ${
                           approvePolicyPreset === val
                             ? "bg-[#222B33] border-[#4BE277] text-[#4BE277]"
                             : "border-transparent text-[#A3ACB6] hover:bg-[#182028]"
@@ -7398,10 +7398,10 @@ export default function App() {
                   )}
                 </section>
 
-                <section className="space-y-1.5">
+                <section className="@container space-y-1.5">
                   <div className="text-sm font-semibold">Daily call limit (optional)</div>
                   <p className="text-xs text-[#A3ACB6]">Resets automatically at 00:00 UTC each day.</p>
-                  <div className="glass-well rounded-lg p-1.5 flex flex-wrap gap-1.5">
+                  <div className="glass-well rounded-lg p-1.5 grid gap-1.5 grid-cols-2 @min-[34rem]:grid-cols-5">
                     {([
                       ["Unlimited", null],
                       ["25/day", 25],
@@ -7414,7 +7414,7 @@ export default function App() {
                         key={label}
                         aria-pressed={approveDailyLimit === limit}
                         onClick={() => setApproveDailyLimit(limit)}
-                        className={`flex-1 px-2.5 py-2 rounded-lg text-xs border transition whitespace-nowrap ${
+                        className={`min-h-11 min-w-0 px-2 py-2 rounded-lg text-xs border transition wrap-anywhere first:col-span-full @min-[34rem]:first:col-span-1 ${
                           approveDailyLimit === limit
                             ? "bg-[#222B33] border-[#4BE277] text-[#4BE277]"
                             : "border-transparent text-[#A3ACB6] hover:bg-[#182028]"
