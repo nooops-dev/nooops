@@ -3307,7 +3307,7 @@ async function probeDaemon(socketPath, opts) {
     verifyDaemonSocketSafety(socketPath, opts);
     const res = await daemonRequest(socketPath, "health", {}, PROBE_TIMEOUT_MS, opts);
     if (res?.running) {
-      return { available: true, protectionMode: res.protectionMode };
+      return { available: true, protectionMode: res.protectionMode, openFaceSigning: res.openFaceSigning };
     }
     return { available: false, socketPresent, failureReason: "Daemon health check reported not running." };
   } catch (err) {
@@ -3317,6 +3317,578 @@ async function probeDaemon(socketPath, opts) {
       failureReason: err instanceof Error ? err.message : String(err)
     };
   }
+}
+
+// src/menu.ts
+import { emitKeypressEvents } from "node:readline";
+
+// src/ui.ts
+function shouldUseColor(stream = process.stdout, env = process.env) {
+  if (env.NO_COLOR && env.NO_COLOR.length > 0) return false;
+  if (env.FORCE_COLOR === "0") return false;
+  if (env.FORCE_COLOR === "1") return true;
+  if (!stream.isTTY) return false;
+  if (env.TERM === "dumb") return false;
+  return true;
+}
+function supportsTrueColor(env = process.env) {
+  const ct = (env.COLORTERM ?? "").toLowerCase();
+  if (ct === "truecolor" || ct === "24bit" || Boolean(env.WT_SESSION)) return true;
+  const prog = env.TERM_PROGRAM ?? "";
+  if (prog === "iTerm.app" || prog === "WezTerm" || prog === "vscode" || prog === "Ghostty") return true;
+  const term = (env.TERM ?? "").toLowerCase();
+  return term.includes("truecolor") || term.includes("direct") || term.includes("256color") || term.includes("kitty") || term.includes("alacritty") || term.includes("wezterm") || term.includes("foot");
+}
+function createCliTheme(stream = process.stdout, env = process.env) {
+  const color = shouldUseColor(stream, env);
+  if (!color) {
+    const id = (s) => s;
+    return {
+      color: false,
+      trueColor: false,
+      green: id,
+      amber: id,
+      red: id,
+      muted: id,
+      soft: id,
+      bright: id,
+      bold: id,
+      border: id,
+      ok: "\u2713",
+      warn: "!",
+      err: "\u2717",
+      dot: "\u25CF",
+      wait: "..."
+    };
+  }
+  const tc = supportsTrueColor(env);
+  const wrap = (code) => (s) => `\x1B[${code}m${s}\x1B[0m`;
+  const green = wrap(tc ? "38;2;75;226;119" : "92");
+  const amber = wrap(tc ? "38;2;255;185;95" : "93");
+  const red = wrap(tc ? "38;2;255;180;171" : "91");
+  const bright = wrap(tc ? "38;2;218;227;238" : "97");
+  const soft = wrap(tc ? "38;2;181;193;207" : "37");
+  const muted = wrap(tc ? "38;2;163;172;182" : "90");
+  const border = wrap(tc ? "38;2;90;98;108" : "90");
+  const bold = wrap("1");
+  return {
+    color: true,
+    trueColor: tc,
+    green,
+    amber,
+    red,
+    muted,
+    soft,
+    bright,
+    bold,
+    border,
+    ok: green("\u2713"),
+    warn: amber("\u25B2"),
+    err: red("\u2717"),
+    dot: green("\u25CF"),
+    wait: amber("\u25CC")
+  };
+}
+function toneFn(theme, tone) {
+  switch (tone) {
+    case "green":
+      return theme.green;
+    case "amber":
+      return theme.amber;
+    case "red":
+      return theme.red;
+    default:
+      return theme.border;
+  }
+}
+var MASCOT_PIXEL_ROWS = [
+  "...........GGGGGG...............",
+  "........GGGGGGGGGGG.............",
+  ".......GGGGGGGGGGGGGG...........",
+  "......GGGGGGGGGDDD.......GGG....",
+  "....GGGGGGGGGGDDGGG.....GGDG....",
+  "....GDDDDDDGGGDGDDDGG..GGDDGG...",
+  "...GDDDDDDDDGDDGDDDGGGGGGGDDG...",
+  "..GDDDDDDDDDGDDGDDGGGGGGGGGGG...",
+  "..GGGGGGGDDDDDDGGGGGGGGGGGGGG...",
+  ".GGGGGGGGGDDDDDGGGGGDGGGGGDDGG..",
+  ".GGGGGGGGGGDDDDGGGDDDDDGGDDDDDG.",
+  "GGGGGGGGGGGDDDGGGDDDDDDDGDWWDDGG",
+  "GGGGGGGGGGGDDGGDDDDDWWDDGGDDDGG.",
+  "GGGDDDDDDGDDDGGGGDDDDDDGGDDGGG..",
+  "GGDDDDDDDDDDDDGGGGGGGGGGGGGGG...",
+  "GDDDDDDDDDDDDDDDGGGGGGGGGGGG....",
+  "DDDDDGGGGDDDDDDDGGGGGGGGGGG.....",
+  "DDDGGGGGGDDDDDDGGGGGGDDDDDG.....",
+  ".DGGGGGGGGDDDDGGGGGGGGDDDGG.....",
+  ".DGGGGGGGGDDDDGGGGGGGGDDGGGG....",
+  ".GGGGGGGDDDDDGGGGGGGGGGDGGG.....",
+  "..GGGGGDDDDDGGGGGGGDDDGDGGD.....",
+  "..GGGGDDDDDDGGGGGGGGDDDDDDG.....",
+  "...GGDDDDGGGGGGGGGDGGGDDDGGG....",
+  "....GDDDGGGGGGGGGGGDGGGGGGGG....",
+  "....DDDDGGDGGGGGGGGDDGGGGGGG....",
+  ".....DDGGGDGGGGGGGGDDGGGGGGG....",
+  "......DGGGGDGGGGGGDDDGGGGGG.....",
+  "........GGGDGGGGGGGGDDGGGGG.....",
+  "............DGGGGGGGGDDGGGGG...."
+];
+var MASCOT_RGB = {
+  G: [70, 219, 117],
+  D: [6, 16, 24],
+  W: [218, 227, 238]
+};
+function rgbSgr(code, bg) {
+  const [r, g, b] = MASCOT_RGB[code];
+  return `${bg ? 48 : 38};2;${r};${g};${b}`;
+}
+function renderHalfBlockMascotLines() {
+  const lines = [];
+  for (let y = 0; y < MASCOT_PIXEL_ROWS.length; y += 2) {
+    const top = MASCOT_PIXEL_ROWS[y];
+    const bot = MASCOT_PIXEL_ROWS[y + 1];
+    let last = -1;
+    for (let x = 0; x < top.length; x++) {
+      if (top[x] !== "." || bot[x] !== ".") last = x;
+    }
+    let line = "";
+    let prevStyle = "";
+    for (let x = 0; x <= last; x++) {
+      const a = top[x];
+      const b = bot[x];
+      let ch;
+      let style;
+      if (a === "." && b === ".") {
+        ch = " ";
+        style = "39;49";
+      } else if (a === b) {
+        ch = "\u2588";
+        style = `${rgbSgr(a, false)};49`;
+      } else if (a === ".") {
+        ch = "\u2584";
+        style = `${rgbSgr(b, false)};49`;
+      } else if (b === ".") {
+        ch = "\u2580";
+        style = `${rgbSgr(a, false)};49`;
+      } else {
+        ch = "\u2580";
+        style = `${rgbSgr(a, false)};${rgbSgr(b, true)}`;
+      }
+      if (style !== prevStyle) {
+        line += `\x1B[${style}m`;
+        prevStyle = style;
+      }
+      line += ch;
+    }
+    lines.push(`${line}\x1B[0m`);
+  }
+  return lines;
+}
+function stripAnsi(s) {
+  return s.replace(/\x1b\[[0-9;]*m/g, "");
+}
+function wrapPlainText(text, width) {
+  if (width <= 8 || text.length <= width) return [text];
+  const words = text.split(/\s+/);
+  const lines = [];
+  let current = "";
+  for (const word of words) {
+    if (!current) {
+      if (word.length <= width) {
+        current = word;
+      } else {
+        for (let i = 0; i < word.length; i += width) {
+          const slice = word.slice(i, i + width);
+          if (i + width < word.length) lines.push(slice);
+          else current = slice;
+        }
+      }
+    } else if (current.length + 1 + word.length <= width) {
+      current = `${current} ${word}`;
+    } else {
+      lines.push(current);
+      if (word.length <= width) {
+        current = word;
+      } else {
+        current = "";
+        for (let i = 0; i < word.length; i += width) {
+          const slice = word.slice(i, i + width);
+          if (i + width < word.length) lines.push(slice);
+          else current = slice;
+        }
+      }
+    }
+  }
+  if (current) lines.push(current);
+  return lines.length > 0 ? lines : [text];
+}
+function wrapMessage(text, stream = process.stdout, opts = {}) {
+  if (!stream.isTTY) return [text];
+  const columns = stream.columns ?? 100;
+  const indent = opts.indent ?? 2;
+  const first = Math.max(20, columns - 1 - (opts.prefixWidth ?? 0));
+  const rest = Math.max(20, columns - 1 - indent);
+  const lines = [];
+  let current = "";
+  for (const word of text.split(/\s+/).filter(Boolean)) {
+    const limit = lines.length === 0 ? first : rest;
+    if (!current) current = word;
+    else if (current.length + 1 + word.length <= limit) current = `${current} ${word}`;
+    else {
+      lines.push(current);
+      current = word;
+    }
+  }
+  if (current) lines.push(current);
+  if (lines.length === 0) return [text];
+  return lines.map((l, i) => i === 0 ? l : `${" ".repeat(indent)}${l}`);
+}
+function formatHelpRow(name, desc, nameWidth, columns, paintName = (s) => s, paintDesc = (s) => s) {
+  const indent = 2 + nameWidth + 2;
+  const room = columns - indent - 1;
+  if (room >= 24) {
+    const lines2 = wrapPlainText(desc, room);
+    return [
+      `  ${paintName(name.padEnd(nameWidth))}  ${paintDesc(lines2[0])}`,
+      ...lines2.slice(1).map((l) => `${" ".repeat(indent)}${paintDesc(l)}`)
+    ].join("\n");
+  }
+  const lines = wrapPlainText(desc, Math.max(20, columns - 7));
+  return [`  ${paintName(name)}`, ...lines.map((l) => `      ${paintDesc(l)}`)].join("\n");
+}
+function formatWrappedKeyValues(rows, theme = createCliTheme(process.stdout), maxLineWidth = 76) {
+  const labelWidth = rows.reduce((max, [k]) => Math.max(max, k.length), 0) + 2;
+  const valueWidth = Math.max(20, maxLineWidth - labelWidth);
+  const indent = " ".repeat(labelWidth);
+  const out = [];
+  for (const [label, rawValue, styleFn] of rows) {
+    const wrapped = wrapPlainText(rawValue, valueWidth);
+    const paint = styleFn ?? ((s) => s);
+    out.push(`${theme.muted(`${label}:`.padEnd(labelWidth))}${paint(wrapped[0])}`);
+    for (let i = 1; i < wrapped.length; i++) {
+      out.push(`${indent}${paint(wrapped[i])}`);
+    }
+  }
+  return out;
+}
+var MASCOT_SIDE_WIDTH = MASCOT_PIXEL_ROWS[0].length + 3;
+var HERO_MIN_COLUMNS = 88;
+var HERO_TEXT_WIDTH = HERO_MIN_COLUMNS - MASCOT_SIDE_WIDTH - 1;
+function renderMascotSideBySide(rightLines, theme = createCliTheme(process.stdout), columns = process.stdout.columns ?? 100) {
+  if (!theme.color || !theme.trueColor) {
+    return rightLines.join("\n");
+  }
+  const mascot = renderHalfBlockMascotLines();
+  const padWidth = mascot.reduce((max, l) => Math.max(max, stripAnsi(l).length), 0);
+  const widestRight = rightLines.reduce((max, l) => Math.max(max, stripAnsi(l).length), 0);
+  if (columns < padWidth + 32 || columns < padWidth + 3 + widestRight + 1) {
+    return [...mascot, "", ...rightLines].join("\n");
+  }
+  const emptyCol = " ".repeat(padWidth);
+  const totalRows = Math.max(mascot.length, rightLines.length);
+  const topOffset = Math.max(0, Math.floor((mascot.length - rightLines.length) / 2));
+  const out = [];
+  for (let i = 0; i < totalRows; i++) {
+    const rawLeft = mascot[i] ?? "";
+    const leftPad = " ".repeat(Math.max(0, padWidth - stripAnsi(rawLeft).length));
+    const left = rawLeft ? `${rawLeft}${leftPad}` : emptyCol;
+    const rightIdx = i - topOffset;
+    const right = rightIdx >= 0 && rightIdx < rightLines.length ? rightLines[rightIdx] : "";
+    out.push(right ? `${left}   ${right}` : left);
+  }
+  return out.join("\n");
+}
+function formatPanel(title, lines, opts) {
+  const theme = opts?.theme ?? createCliTheme(process.stderr);
+  const paint = toneFn(theme, opts?.tone ?? "green");
+  const out = [];
+  out.push(`${paint("\u256D\u2500")} ${title}`);
+  for (const line of lines) {
+    out.push(line ? `${paint("\u2502")}  ${line}` : paint("\u2502"));
+  }
+  if (opts?.footer) {
+    out.push(`${paint("\u2570\u2500")} ${opts.footer}`);
+  } else {
+    out.push(`${paint("\u2570")}${paint("\u2500".repeat(28))}`);
+  }
+  return out.join("\n");
+}
+function formatKeyValues(rows, theme = createCliTheme(process.stdout)) {
+  const width = rows.reduce((max, [k]) => Math.max(max, k.length), 0);
+  return rows.map(([label, val]) => `${theme.muted(`${label}:`.padEnd(width + 2))}${val}`);
+}
+
+// src/menu.ts
+function createMenuSurface() {
+  return { lines: 0, cursorHidden: false };
+}
+function clearMenuSurface(surface, write = (text) => process.stderr.write(text), isTTY = Boolean(process.stderr.isTTY)) {
+  if (!isTTY) {
+    surface.lines = 0;
+    surface.cursorHidden = false;
+    return;
+  }
+  let buf = "";
+  if (surface.lines > 0 || surface.cursorHidden) {
+    buf += "\x1B[?2026h";
+    if (surface.lines > 0) {
+      buf += `\r\x1B[${surface.lines}A\x1B[J`;
+      surface.lines = 0;
+    }
+    if (surface.cursorHidden) {
+      buf += "\x1B[?25h";
+      surface.cursorHidden = false;
+    }
+    buf += "\x1B[?2026l";
+    write(buf);
+  }
+}
+function normalizeItem(raw) {
+  if (typeof raw === "string") {
+    return { label: sanitizeSingleLineText(raw) };
+  }
+  return {
+    ...raw,
+    label: sanitizeSingleLineText(raw.label),
+    badge: raw.badge ? sanitizeSingleLineText(raw.badge) : void 0,
+    command: raw.command ? sanitizeSingleLineText(raw.command) : void 0,
+    description: raw.description ? sanitizeSingleLineText(raw.description) : void 0
+  };
+}
+function truncate(text, max) {
+  if (max <= 0) return "";
+  if (text.length <= max) return text;
+  if (max === 1) return "\u2026";
+  return text.slice(0, max - 1) + "\u2026";
+}
+function renderRow(item, isSelected, theme, layout) {
+  const rail = theme.border("\u2502");
+  const selector = isSelected ? theme.green("\u203A ") : "  ";
+  const badgeRaw = item.badge ? ` ${item.badge}` : "";
+  const chevronRaw = item.submenu ? "  \u203A" : "";
+  const showDetail = layout.hasRightColumn && layout.innerWidth >= layout.leftColWidth + 18;
+  const maxLeft = showDetail ? layout.leftColWidth : layout.innerWidth;
+  const reservedTail = badgeRaw.length + chevronRaw.length;
+  const maxLabel = Math.max(4, maxLeft - reservedTail);
+  const labelText = truncate(item.label, maxLabel);
+  const showBadge = Boolean(item.badge) && labelText.length + badgeRaw.length + chevronRaw.length <= maxLeft;
+  const badgeText = showBadge ? badgeRaw : "";
+  const showChevron = Boolean(item.submenu) && labelText.length + badgeText.length + chevronRaw.length <= maxLeft;
+  const styledLabel = isSelected ? theme.green(theme.bold(labelText)) : item.muted ? theme.muted(labelText) : theme.bright(labelText);
+  const styledBadge = badgeText ? item.badgeTone === "muted" ? theme.muted(badgeText) : theme.green(badgeText) : "";
+  let leftVisibleLen = labelText.length + badgeText.length;
+  let leftPart = `${styledLabel}${styledBadge}`;
+  if (showChevron) {
+    if (showDetail) {
+      const padToChevron = Math.max(2, layout.leftColWidth - leftVisibleLen - 1);
+      leftPart += " ".repeat(padToChevron) + (isSelected ? theme.green("\u203A") : theme.muted("\u203A"));
+      leftVisibleLen += padToChevron + 1;
+    } else {
+      leftPart += "  " + (isSelected ? theme.green("\u203A") : theme.muted("\u203A"));
+      leftVisibleLen += 3;
+    }
+  }
+  if (!showDetail) {
+    return `${rail}  ${selector}${leftPart}`;
+  }
+  const gapAfterLeft = Math.max(3, layout.leftColWidth - leftVisibleLen + 3);
+  const rightBudget = layout.innerWidth - (leftVisibleLen + gapAfterLeft);
+  if (rightBudget <= 6) {
+    return `${rail}  ${selector}${leftPart}`;
+  }
+  let rightPart = "";
+  if (layout.separateCmdCol && item.command) {
+    const cmdText = truncate(item.command, Math.min(layout.cmdColWidth, rightBudget));
+    const styledCmd = isSelected ? theme.green(cmdText) : theme.soft(cmdText);
+    const descBudget = rightBudget - layout.cmdColWidth - 3;
+    if (item.description && descBudget >= 16 && cmdText.length <= layout.cmdColWidth) {
+      const cmdPad = " ".repeat(Math.max(3, layout.cmdColWidth - cmdText.length + 3));
+      rightPart = `${styledCmd}${cmdPad}${theme.muted(truncate(item.description, descBudget))}`;
+    } else {
+      rightPart = styledCmd;
+    }
+  } else if (item.command && item.description) {
+    const sep2 = " \xB7 ";
+    if (item.command.length + sep2.length + 14 <= rightBudget) {
+      const descText = truncate(item.description, rightBudget - item.command.length - sep2.length);
+      rightPart = `${theme.green(item.command)}${theme.muted(sep2 + descText)}`;
+    } else {
+      rightPart = theme.green(truncate(item.command, rightBudget));
+    }
+  } else if (item.command) {
+    rightPart = theme.green(truncate(item.command, rightBudget));
+  } else if (item.description) {
+    rightPart = theme.muted(truncate(item.description, rightBudget));
+  }
+  return rightPart ? `${rail}  ${selector}${leftPart}${" ".repeat(gapAfterLeft)}${rightPart}` : `${rail}  ${selector}${leftPart}`;
+}
+function selectOption(title, rawItems, opts = {}, initial = 0) {
+  const items = rawItems.map(normalizeItem);
+  const input = opts.input ?? process.stdin;
+  const write = opts.stderrWrite ?? ((text) => process.stderr.write(text));
+  const isTTY = opts.isTTY ?? Boolean(process.stderr.isTTY);
+  const theme = createCliTheme({ isTTY }, opts.env ?? process.env);
+  const surface = opts.surface ?? createMenuSurface();
+  const clearOnFinish = opts.clearOnFinish ?? true;
+  const wasRaw = Boolean(input.isRaw);
+  const wasPaused = input.isPaused();
+  let selected = Math.max(0, Math.min(initial, Math.max(0, items.length - 1)));
+  const cleanTitle = sanitizeSingleLineText(title);
+  const cleanSubtitle = opts.subtitle ? sanitizeSingleLineText(opts.subtitle) : void 0;
+  function buildFrame() {
+    const columns = opts.columns ?? process.stderr.columns ?? 100;
+    const rows = opts.rows ?? process.stderr.rows ?? 24;
+    const maxLineWidth = Math.max(20, columns - 1);
+    const innerWidth = Math.max(12, maxLineWidth - 5);
+    const headerLines = cleanSubtitle ? 3 : 2;
+    const footerLines = 1;
+    const maxVisibleSlots = Math.max(1, rows - headerLines - footerLines - 3);
+    const totalSpacers = items.reduce((n, item, idx) => n + (idx > 0 && item.gapBefore ? 1 : 0), 0);
+    const needsScroll = items.length + totalSpacers > maxVisibleSlots;
+    const visibleItemCount = needsScroll ? Math.max(1, Math.min(items.length, maxVisibleSlots - 2)) : items.length;
+    const first = needsScroll ? Math.max(0, Math.min(selected - Math.floor(visibleItemCount / 2), items.length - visibleItemCount)) : 0;
+    const last = first + visibleItemCount;
+    const commandCount = items.filter((item) => Boolean(item.command)).length;
+    const submenuCount = items.filter((item) => Boolean(item.submenu)).length;
+    const separateCmdCol = commandCount >= 2 && submenuCount === 0;
+    const maxCmdLen = separateCmdCol ? items.reduce((m, item) => Math.max(m, item.command?.length ?? 0), 0) : 0;
+    const cmdColWidth = Math.min(maxCmdLen, Math.max(14, Math.floor(innerWidth * 0.3)));
+    const maxLeftPlain = items.reduce((m, item) => {
+      const len = item.label.length + (item.badge ? item.badge.length + 1 : 0) + (item.submenu ? 3 : 0);
+      return Math.max(m, len);
+    }, 0);
+    const hasRightColumn = items.some((item) => Boolean(item.command || item.description));
+    const leftColWidth = hasRightColumn ? Math.min(Math.max(maxLeftPlain, 22), Math.max(24, Math.floor(innerWidth * 0.46))) : innerWidth;
+    const rail = theme.border("\u2502");
+    const frame = [];
+    const titleBudget = Math.max(8, maxLineWidth - 3);
+    frame.push(`${theme.green("\u256D\u2500")} ${theme.bold(theme.bright(truncate(cleanTitle, titleBudget)))}`);
+    if (cleanSubtitle) {
+      frame.push(`${rail}  ${theme.muted(truncate(cleanSubtitle, Math.max(8, maxLineWidth - 3)))}`);
+    }
+    frame.push(rail);
+    if (needsScroll && first > 0) {
+      frame.push(`${rail}    ${theme.muted(`\u2191 ${first} more`)}`);
+    }
+    for (let i = first; i < last; i++) {
+      const item = items[i];
+      if (!needsScroll && i > first && item.gapBefore) {
+        frame.push(rail);
+      }
+      frame.push(
+        renderRow(item, i === selected, theme, {
+          innerWidth,
+          leftColWidth,
+          cmdColWidth,
+          separateCmdCol,
+          hasRightColumn
+        })
+      );
+    }
+    if (needsScroll && last < items.length) {
+      frame.push(`${rail}    ${theme.muted(`\u2193 ${items.length - last} more`)}`);
+    }
+    const defaultHint = maxLineWidth < 46 ? "\u2191\u2193 Move \xB7 Enter Select \xB7 Esc Back" : opts.allowLeftBack ? "\u2191\u2193 Move \xB7 Enter Select \xB7 \u2190/Esc Back" : "\u2191\u2193 Move \xB7 Enter Select \xB7 Esc Quit";
+    const hintText = truncate(sanitizeSingleLineText(opts.hint ?? defaultHint), Math.max(8, maxLineWidth - 3));
+    frame.push(`${theme.border("\u2570\u2500")} ${theme.muted(hintText)}`);
+    return frame;
+  }
+  function draw() {
+    const frame = buildFrame();
+    let buf = "";
+    if (isTTY) {
+      buf += "\x1B[?2026h";
+      if (!surface.cursorHidden) {
+        buf += "\x1B[?25l";
+        surface.cursorHidden = true;
+      }
+      if (surface.lines > 0) {
+        buf += `\r\x1B[${surface.lines}A`;
+      }
+      for (const line of frame) {
+        buf += `${line}\x1B[K
+`;
+      }
+      if (frame.length < surface.lines) {
+        buf += "\x1B[J";
+      }
+      buf += "\x1B[?2026l";
+    } else {
+      buf = frame.join("\n") + "\n";
+    }
+    surface.lines = frame.length;
+    write(buf);
+  }
+  return new Promise((resolve5, reject) => {
+    function close(shouldClear) {
+      input.off("keypress", onKey);
+      input.off("end", quit);
+      process.stderr.off("resize", draw);
+      if (typeof input.setRawMode === "function") {
+        input.setRawMode(wasRaw);
+      }
+      if (wasPaused || input === process.stdin) input.pause();
+      if (shouldClear) {
+        clearMenuSurface(surface, write, isTTY);
+      }
+    }
+    function finish(value) {
+      const shouldClear = clearOnFinish || value === "quit";
+      close(shouldClear);
+      resolve5(value);
+    }
+    function quit() {
+      finish("quit");
+    }
+    function onKey(_text, key) {
+      if (key.ctrl && (key.name === "c" || key.name === "d")) return quit();
+      switch (key.name) {
+        case "escape":
+          return finish("back");
+        case "left":
+        case "backspace":
+          if (opts.allowLeftBack) return finish("back");
+          return;
+        case "right":
+          if (items[selected]?.submenu) return finish(selected);
+          return;
+        case "return":
+        case "enter":
+          return finish(selected);
+        case "up":
+        case "k":
+          selected = (selected + items.length - 1) % items.length;
+          break;
+        case "down":
+        case "j":
+          selected = (selected + 1) % items.length;
+          break;
+        case "home":
+          selected = 0;
+          break;
+        case "end":
+          selected = items.length - 1;
+          break;
+        default:
+          return;
+      }
+      draw();
+    }
+    try {
+      emitKeypressEvents(input);
+      if (typeof input.setRawMode === "function") {
+        input.setRawMode(true);
+      }
+      input.on("keypress", onKey);
+      input.once("end", quit);
+      process.stderr.on("resize", draw);
+      input.resume();
+      draw();
+    } catch (error) {
+      close(true);
+      reject(error);
+    }
+  });
 }
 
 // src/own-daemon.ts
@@ -3623,7 +4195,7 @@ function verifyReleaseBundle(opts) {
 }
 
 // src/updater.ts
-var CLI_VERSION = "0.1.15";
+var CLI_VERSION = "0.1.16";
 var DEFAULT_RELEASE_ORIGIN = "https://nooops.dev";
 var DEFAULT_BACKGROUND_TIMEOUT_MS = 1500;
 var DEFAULT_EXPLICIT_TIMEOUT_MS = 1e4;
@@ -5289,304 +5861,6 @@ import * as os4 from "node:os";
 import * as path7 from "node:path";
 import * as readline from "node:readline/promises";
 import { spawnSync as spawnSync3 } from "node:child_process";
-
-// src/ui.ts
-function shouldUseColor(stream = process.stdout, env = process.env) {
-  if (env.NO_COLOR && env.NO_COLOR.length > 0) return false;
-  if (env.FORCE_COLOR === "0") return false;
-  if (env.FORCE_COLOR === "1") return true;
-  if (!stream.isTTY) return false;
-  if (env.TERM === "dumb") return false;
-  return true;
-}
-function supportsTrueColor(env = process.env) {
-  const ct = (env.COLORTERM ?? "").toLowerCase();
-  if (ct === "truecolor" || ct === "24bit" || Boolean(env.WT_SESSION)) return true;
-  const prog = env.TERM_PROGRAM ?? "";
-  if (prog === "iTerm.app" || prog === "WezTerm" || prog === "vscode" || prog === "Ghostty") return true;
-  const term = (env.TERM ?? "").toLowerCase();
-  return term.includes("truecolor") || term.includes("direct") || term.includes("256color") || term.includes("kitty") || term.includes("alacritty") || term.includes("wezterm") || term.includes("foot");
-}
-function createCliTheme(stream = process.stdout, env = process.env) {
-  const color = shouldUseColor(stream, env);
-  if (!color) {
-    const id = (s) => s;
-    return {
-      color: false,
-      trueColor: false,
-      green: id,
-      amber: id,
-      red: id,
-      muted: id,
-      soft: id,
-      bright: id,
-      bold: id,
-      border: id,
-      ok: "\u2713",
-      warn: "!",
-      err: "\u2717",
-      dot: "\u25CF",
-      wait: "..."
-    };
-  }
-  const tc = supportsTrueColor(env);
-  const wrap = (code) => (s) => `\x1B[${code}m${s}\x1B[0m`;
-  const green = wrap(tc ? "38;2;75;226;119" : "92");
-  const amber = wrap(tc ? "38;2;255;185;95" : "93");
-  const red = wrap(tc ? "38;2;255;180;171" : "91");
-  const bright = wrap(tc ? "38;2;218;227;238" : "97");
-  const soft = wrap(tc ? "38;2;181;193;207" : "37");
-  const muted = wrap(tc ? "38;2;163;172;182" : "90");
-  const border = wrap(tc ? "38;2;90;98;108" : "90");
-  const bold = wrap("1");
-  return {
-    color: true,
-    trueColor: tc,
-    green,
-    amber,
-    red,
-    muted,
-    soft,
-    bright,
-    bold,
-    border,
-    ok: green("\u2713"),
-    warn: amber("\u25B2"),
-    err: red("\u2717"),
-    dot: green("\u25CF"),
-    wait: amber("\u25CC")
-  };
-}
-function toneFn(theme, tone) {
-  switch (tone) {
-    case "green":
-      return theme.green;
-    case "amber":
-      return theme.amber;
-    case "red":
-      return theme.red;
-    default:
-      return theme.border;
-  }
-}
-var MASCOT_PIXEL_ROWS = [
-  "...........GGGGGG...............",
-  "........GGGGGGGGGGG.............",
-  ".......GGGGGGGGGGGGGG...........",
-  "......GGGGGGGGGDDD.......GGG....",
-  "....GGGGGGGGGGDDGGG.....GGDG....",
-  "....GDDDDDDGGGDGDDDGG..GGDDGG...",
-  "...GDDDDDDDDGDDGDDDGGGGGGGDDG...",
-  "..GDDDDDDDDDGDDGDDGGGGGGGGGGG...",
-  "..GGGGGGGDDDDDDGGGGGGGGGGGGGG...",
-  ".GGGGGGGGGDDDDDGGGGGDGGGGGDDGG..",
-  ".GGGGGGGGGGDDDDGGGDDDDDGGDDDDDG.",
-  "GGGGGGGGGGGDDDGGGDDDDDDDGDWWDDGG",
-  "GGGGGGGGGGGDDGGDDDDDWWDDGGDDDGG.",
-  "GGGDDDDDDGDDDGGGGDDDDDDGGDDGGG..",
-  "GGDDDDDDDDDDDDGGGGGGGGGGGGGGG...",
-  "GDDDDDDDDDDDDDDDGGGGGGGGGGGG....",
-  "DDDDDGGGGDDDDDDDGGGGGGGGGGG.....",
-  "DDDGGGGGGDDDDDDGGGGGGDDDDDG.....",
-  ".DGGGGGGGGDDDDGGGGGGGGDDDGG.....",
-  ".DGGGGGGGGDDDDGGGGGGGGDDGGGG....",
-  ".GGGGGGGDDDDDGGGGGGGGGGDGGG.....",
-  "..GGGGGDDDDDGGGGGGGDDDGDGGD.....",
-  "..GGGGDDDDDDGGGGGGGGDDDDDDG.....",
-  "...GGDDDDGGGGGGGGGDGGGDDDGGG....",
-  "....GDDDGGGGGGGGGGGDGGGGGGGG....",
-  "....DDDDGGDGGGGGGGGDDGGGGGGG....",
-  ".....DDGGGDGGGGGGGGDDGGGGGGG....",
-  "......DGGGGDGGGGGGDDDGGGGGG.....",
-  "........GGGDGGGGGGGGDDGGGGG.....",
-  "............DGGGGGGGGDDGGGGG...."
-];
-var MASCOT_RGB = {
-  G: [70, 219, 117],
-  D: [6, 16, 24],
-  W: [218, 227, 238]
-};
-function rgbSgr(code, bg) {
-  const [r, g, b] = MASCOT_RGB[code];
-  return `${bg ? 48 : 38};2;${r};${g};${b}`;
-}
-function renderHalfBlockMascotLines() {
-  const lines = [];
-  for (let y = 0; y < MASCOT_PIXEL_ROWS.length; y += 2) {
-    const top = MASCOT_PIXEL_ROWS[y];
-    const bot = MASCOT_PIXEL_ROWS[y + 1];
-    let last = -1;
-    for (let x = 0; x < top.length; x++) {
-      if (top[x] !== "." || bot[x] !== ".") last = x;
-    }
-    let line = "";
-    let prevStyle = "";
-    for (let x = 0; x <= last; x++) {
-      const a = top[x];
-      const b = bot[x];
-      let ch;
-      let style;
-      if (a === "." && b === ".") {
-        ch = " ";
-        style = "39;49";
-      } else if (a === b) {
-        ch = "\u2588";
-        style = `${rgbSgr(a, false)};49`;
-      } else if (a === ".") {
-        ch = "\u2584";
-        style = `${rgbSgr(b, false)};49`;
-      } else if (b === ".") {
-        ch = "\u2580";
-        style = `${rgbSgr(a, false)};49`;
-      } else {
-        ch = "\u2580";
-        style = `${rgbSgr(a, false)};${rgbSgr(b, true)}`;
-      }
-      if (style !== prevStyle) {
-        line += `\x1B[${style}m`;
-        prevStyle = style;
-      }
-      line += ch;
-    }
-    lines.push(`${line}\x1B[0m`);
-  }
-  return lines;
-}
-function stripAnsi(s) {
-  return s.replace(/\x1b\[[0-9;]*m/g, "");
-}
-function wrapPlainText(text, width) {
-  if (width <= 8 || text.length <= width) return [text];
-  const words = text.split(/\s+/);
-  const lines = [];
-  let current = "";
-  for (const word of words) {
-    if (!current) {
-      if (word.length <= width) {
-        current = word;
-      } else {
-        for (let i = 0; i < word.length; i += width) {
-          const slice = word.slice(i, i + width);
-          if (i + width < word.length) lines.push(slice);
-          else current = slice;
-        }
-      }
-    } else if (current.length + 1 + word.length <= width) {
-      current = `${current} ${word}`;
-    } else {
-      lines.push(current);
-      if (word.length <= width) {
-        current = word;
-      } else {
-        current = "";
-        for (let i = 0; i < word.length; i += width) {
-          const slice = word.slice(i, i + width);
-          if (i + width < word.length) lines.push(slice);
-          else current = slice;
-        }
-      }
-    }
-  }
-  if (current) lines.push(current);
-  return lines.length > 0 ? lines : [text];
-}
-function wrapMessage(text, stream = process.stdout, opts = {}) {
-  if (!stream.isTTY) return [text];
-  const columns = stream.columns ?? 100;
-  const indent = opts.indent ?? 2;
-  const first = Math.max(20, columns - 1 - (opts.prefixWidth ?? 0));
-  const rest = Math.max(20, columns - 1 - indent);
-  const lines = [];
-  let current = "";
-  for (const word of text.split(/\s+/).filter(Boolean)) {
-    const limit = lines.length === 0 ? first : rest;
-    if (!current) current = word;
-    else if (current.length + 1 + word.length <= limit) current = `${current} ${word}`;
-    else {
-      lines.push(current);
-      current = word;
-    }
-  }
-  if (current) lines.push(current);
-  if (lines.length === 0) return [text];
-  return lines.map((l, i) => i === 0 ? l : `${" ".repeat(indent)}${l}`);
-}
-function formatHelpRow(name, desc, nameWidth, columns, paintName = (s) => s, paintDesc = (s) => s) {
-  const indent = 2 + nameWidth + 2;
-  const room = columns - indent - 1;
-  if (room >= 24) {
-    const lines2 = wrapPlainText(desc, room);
-    return [
-      `  ${paintName(name.padEnd(nameWidth))}  ${paintDesc(lines2[0])}`,
-      ...lines2.slice(1).map((l) => `${" ".repeat(indent)}${paintDesc(l)}`)
-    ].join("\n");
-  }
-  const lines = wrapPlainText(desc, Math.max(20, columns - 7));
-  return [`  ${paintName(name)}`, ...lines.map((l) => `      ${paintDesc(l)}`)].join("\n");
-}
-function formatWrappedKeyValues(rows, theme = createCliTheme(process.stdout), maxLineWidth = 76) {
-  const labelWidth = rows.reduce((max, [k]) => Math.max(max, k.length), 0) + 2;
-  const valueWidth = Math.max(20, maxLineWidth - labelWidth);
-  const indent = " ".repeat(labelWidth);
-  const out = [];
-  for (const [label, rawValue, styleFn] of rows) {
-    const wrapped = wrapPlainText(rawValue, valueWidth);
-    const paint = styleFn ?? ((s) => s);
-    out.push(`${theme.muted(`${label}:`.padEnd(labelWidth))}${paint(wrapped[0])}`);
-    for (let i = 1; i < wrapped.length; i++) {
-      out.push(`${indent}${paint(wrapped[i])}`);
-    }
-  }
-  return out;
-}
-var MASCOT_SIDE_WIDTH = MASCOT_PIXEL_ROWS[0].length + 3;
-var HERO_MIN_COLUMNS = 88;
-var HERO_TEXT_WIDTH = HERO_MIN_COLUMNS - MASCOT_SIDE_WIDTH - 1;
-function renderMascotSideBySide(rightLines, theme = createCliTheme(process.stdout), columns = process.stdout.columns ?? 100) {
-  if (!theme.color || !theme.trueColor) {
-    return rightLines.join("\n");
-  }
-  const mascot = renderHalfBlockMascotLines();
-  const padWidth = mascot.reduce((max, l) => Math.max(max, stripAnsi(l).length), 0);
-  const widestRight = rightLines.reduce((max, l) => Math.max(max, stripAnsi(l).length), 0);
-  if (columns < padWidth + 32 || columns < padWidth + 3 + widestRight + 1) {
-    return [...mascot, "", ...rightLines].join("\n");
-  }
-  const emptyCol = " ".repeat(padWidth);
-  const totalRows = Math.max(mascot.length, rightLines.length);
-  const topOffset = Math.max(0, Math.floor((mascot.length - rightLines.length) / 2));
-  const out = [];
-  for (let i = 0; i < totalRows; i++) {
-    const rawLeft = mascot[i] ?? "";
-    const leftPad = " ".repeat(Math.max(0, padWidth - stripAnsi(rawLeft).length));
-    const left = rawLeft ? `${rawLeft}${leftPad}` : emptyCol;
-    const rightIdx = i - topOffset;
-    const right = rightIdx >= 0 && rightIdx < rightLines.length ? rightLines[rightIdx] : "";
-    out.push(right ? `${left}   ${right}` : left);
-  }
-  return out.join("\n");
-}
-function formatPanel(title, lines, opts) {
-  const theme = opts?.theme ?? createCliTheme(process.stderr);
-  const paint = toneFn(theme, opts?.tone ?? "green");
-  const out = [];
-  out.push(`${paint("\u256D\u2500")} ${title}`);
-  for (const line of lines) {
-    out.push(line ? `${paint("\u2502")}  ${line}` : paint("\u2502"));
-  }
-  if (opts?.footer) {
-    out.push(`${paint("\u2570\u2500")} ${opts.footer}`);
-  } else {
-    out.push(`${paint("\u2570")}${paint("\u2500".repeat(28))}`);
-  }
-  return out.join("\n");
-}
-function formatKeyValues(rows, theme = createCliTheme(process.stdout)) {
-  const width = rows.reduce((max, [k]) => Math.max(max, k.length), 0);
-  return rows.map(([label, val]) => `${theme.muted(`${label}:`.padEnd(width + 2))}${val}`);
-}
-
-// src/ssh.ts
 var DEFAULT_CLOUD_URL = "https://app.nooops.dev";
 var NOOOPS_SSH_KEY_BASENAME = "nooops_ed25519";
 var HOST_TOKEN_RE = /^nooops_host_[A-Za-z0-9_-]{16,128}$/;
@@ -7633,6 +7907,7 @@ async function cmdConnect(args, opts) {
   let name = os5.hostname();
   let explicitName = false;
   const detectedOs = detectLocalOs();
+  let signingKeyId;
   let scope;
   let keychainOnly = false;
   let forcePassphrase = false;
@@ -7645,7 +7920,11 @@ async function cmdConnect(args, opts) {
       name = args[++i];
       explicitName = true;
     } else if (args[i] === "--scope" && args[i + 1]) scope = args[++i];
-    else if (args[i] === "--keychain-only") keychainOnly = true;
+    else if (args[i] === "--openface-key") {
+      signingKeyId = args[++i];
+      if (!signingKeyId || !signingKeyPattern.test(signingKeyId)) throw new Error("Supply the signing Key ID from the Vault.");
+      if (!explicitName) name = "OpenFace witness";
+    } else if (args[i] === "--keychain-only") keychainOnly = true;
     else if (args[i] === "--passphrase") forcePassphrase = true;
     else if (args[i] === "--force" || args[i] === "--yes" || args[i] === "-y") force = true;
   }
@@ -7663,7 +7942,7 @@ async function cmdConnect(args, opts) {
     }
   });
   const useWizard = isInteractive && !explicitUrl && !force;
-  if (isInteractive && !keychainOnly && !forcePassphrase && opts?.daemonSocketPath === void 0) {
+  if (isInteractive && !signingKeyId && !keychainOnly && !forcePassphrase && opts?.daemonSocketPath === void 0) {
     const done = await offerOwnDaemon({ env: opts?.env ?? process.env, prompt: promptLine, writeErr });
     if (done) return;
   }
@@ -7673,20 +7952,36 @@ async function cmdConnect(args, opts) {
         `${theme.dot} ${theme.bold(theme.bright("NoOops Guided Setup"))}`,
         theme.muted("4 quick steps: Server -> Device -> Approve -> Ready")
       ],
-      theme
+      theme,
+      process.stderr.columns ?? 100
     );
     writeErr(`
 ${intro}
 
 `);
     writeErr(`${theme.green("[1/4]")} ${theme.bold(theme.bright("Choose your Vault"))}
+
 `);
-    writeErr(`  ${theme.green("1)")} NoOops Cloud ${theme.soft("[default]")}
+    const vault = await selectOption(
+      "Vault Server",
+      [
+        {
+          label: "NoOops Cloud",
+          badge: "[recommended]",
+          badgeTone: "green",
+          description: "app.nooops.dev \xB7 managed Vault"
+        },
+        {
+          label: "Self-hosted",
+          description: "Connect to your own Vault server"
+        }
+      ],
+      { ...opts, hint: "\u2191\u2193 Move \xB7 Enter Select \xB7 Esc Cancel" }
+    );
+    if (typeof vault !== "number") return;
+    const isCloud = vault === 0;
+    writeErr(`  ${theme.ok} ${theme.bright(isCloud ? "NoOops Cloud" : "Self-hosted")}
 `);
-    writeErr(`  ${theme.green("2)")} Self-Hosted
-`);
-    const choice = (await promptLine(`  Select [1-2] (Enter for 1): `)).trim();
-    const isCloud = choice !== "2";
     if (!isCloud) {
       const rawCustom = (await promptLine(`  Vault HTTPS URL: `)).trim();
       if (!rawCustom) {
@@ -7735,12 +8030,24 @@ ${intro}
     writeErr(`${theme.green("[3/4]")} ${theme.bold(theme.bright("Approve this device"))}
 `);
   }
+  if (signingKeyId) {
+    const env = opts?.env ?? process.env;
+    if (forcePassphrase) throw new Error("OpenFace needs noninteractive credential storage.");
+    if (!keychainOnly && env.NOOOPS_KEYCHAIN_ONLY !== "1") {
+      const socket = resolveDaemonSocketPath(env, opts?.daemonSocketPath);
+      const daemon = await probeDaemon(socket, buildDaemonRpcOpts(opts, env));
+      if (daemon.available && !daemon.openFaceSigning) {
+        throw new Error("Update nooopsd to a version with OpenFace signing before pairing.");
+      }
+      if (!daemon.available) keychainOnly = true;
+    }
+  }
   const startResp = await fetchNoRedirects(
     `${url}/api/device/start`,
     {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ ...scope ? { scope } : {}, os: detectedOs })
+      body: JSON.stringify({ ...scope ? { scope } : {}, os: detectedOs, signing_key_id: signingKeyId })
     },
     { rejectRedirects: true, fetchImpl }
   );
@@ -7748,6 +8055,9 @@ ${intro}
     throw new Error(`Failed to start pairing (${startResp.status})`);
   }
   const start = await startResp.json();
+  if (signingKeyId && start.signing_key_id !== signingKeyId) {
+    throw new Error("This Vault needs an update to support single-key pairing.");
+  }
   let parsedVerifyUri;
   try {
     parsedVerifyUri = new URL(start.verification_uri_complete);
@@ -7857,7 +8167,7 @@ ${theme.green("[4/4]")} ${theme.bold(theme.green("Connected and ready!"))}
         ),
         {
           tone: "green",
-          footer: theme.muted("Next: run `nooops setup --agent claude-code` or `nooops status`."),
+          footer: theme.muted(signingKeyId ? "Ready for an OpenFace dry run." : "Next: run `nooops setup --agent claude-code` or `nooops status`."),
           theme
         }
       );
@@ -8519,63 +8829,97 @@ ${proxyErr ? `${proxyErr}
     });
   }
 }
-function formatHelpText(stream = process.stdout) {
-  const theme = createCliTheme(stream);
-  const helpCols = process.stdout.columns ?? 100;
+function formatHelpText(stream = process.stdout, topic = "all", env = process.env) {
+  const theme = createCliTheme(stream, env);
+  const helpCols = stream.columns ?? process.stdout.columns ?? 100;
   const cmdRow = (cmd, desc) => formatHelpRow(cmd, desc, 46, helpCols, theme.green, theme.muted);
   const envRow = (name, desc) => formatHelpRow(name, desc, 23, helpCols, theme.soft, theme.muted);
+  const brandLine = `${theme.bold(theme.bright("NoOops"))} ${theme.green("CLI")} ${theme.muted(`\xB7 v${CLI_VERSION}`)}`;
+  const heroLines = [
+    brandLine,
+    theme.muted("API key vault & outbound credential proxy"),
+    theme.muted("for AI and apps."),
+    theme.soft("https://nooops.dev")
+  ];
   const header = renderMascotSideBySide(
-    [
-      `${theme.bold(theme.bright("NoOops"))} ${theme.green("CLI")} ${theme.muted(`\xB7 v${CLI_VERSION}`)}`,
-      theme.muted("API key vault & outbound credential proxy"),
-      theme.muted("for AI and apps."),
-      theme.soft("https://nooops.dev")
-    ],
-    theme
+    topic === "overview" && !theme.color ? [brandLine] : heroLines,
+    theme,
+    helpCols
   );
-  return [
-    "",
-    header,
-    "",
-    theme.bold(theme.bright("Setup & Pairing")),
-    cmdRow("nooops connect [--force] [--url URL]", "Pair this device via phone approval"),
-    cmdRow("nooops use <owner/repo[/env]>", "Set active project scope"),
-    cmdRow("nooops status", "Show device details and token protection level"),
-    cmdRow("nooops migrate [--keychain-only|--passphrase]", "Upgrade legacy token storage"),
-    cmdRow("nooops disconnect [--local-only] [--keep-agent-config]", "Clear local session, revoke & restore agent config"),
-    "",
-    theme.bold(theme.bright("Using Secrets")),
-    cmdRow("nooops call <service> <METHOD> <path>", "Call an upstream API through NoOops"),
-    cmdRow("nooops local env|call <scope> <service> ...", "Direct provider execution via nooopsd"),
-    cmdRow("nooops env [--scope ...] [--shell sh|ps]", "Print env exports containing proxy token"),
-    cmdRow("nooops init [--hook-only]", "Scan for secret patterns & install Git hook"),
-    cmdRow("nooops setup [--agent claude-code|cursor|codex|opencode|all] [--dry-run]", "Install NoOops Skill & MCP for AI coding agents"),
-    cmdRow("nooops mcp", "Run MCP stdio server"),
-    "",
-    theme.bold(theme.bright("SSH Access")),
-    cmdRow("nooops ssh knock [host] [--user NAME] [--url URL]", "Request phone-approved SSH access to a host"),
-    cmdRow("nooops ssh host [--strict] [--yes] [--url URL]", "Register THIS machine as an SSH host (Linux/Windows)"),
-    cmdRow("nooops ssh status [--no-probe]", "Show local SSH key and managed hosts"),
-    cmdRow("nooops ssh discover", "Scan ~/.ssh/config & known_hosts for existing servers"),
-    "",
-    theme.bold(theme.bright("Updates & Recovery")),
-    cmdRow("nooops update [--check]", "Verify and install a 2-of-3 signed CLI update"),
-    cmdRow("nooops recover <backup-file>", "Decrypt an offline backup (.nps) and print"),
-    "",
-    theme.bold(theme.bright("Environment Variables")),
-    envRow("NOOOPS_DEVICE_TOKEN", "In-memory token fallback (less secure than keyring/daemon)"),
-    envRow("NOOOPS_URL", "Trusted server origin override when using NOOOPS_DEVICE_TOKEN"),
-    envRow("NOOOPS_SCOPE", "Active scope override (owner/repo[/env])"),
-    envRow("NOOOPS_KEYCHAIN_ONLY", "Set to 1 to forbid encrypted-file fallback"),
-    envRow("NOOOPS_SOCKET_PATH", "Override nooopsd Unix socket path"),
-    envRow("NOOOPS_DISABLE_DAEMON", "Set to 1 to bypass the Linux nooopsd service"),
-    envRow("NOOOPS_UPDATE_ENABLED", "Set to 0 to turn off the signed update check"),
-    envRow("NOOOPS_NO_UPDATE", "Set to 1 to skip startup update checks"),
-    envRow("NO_COLOR", "Set to 1 to disable colored terminal output")
-  ].join("\n");
+  if (topic === "overview") {
+    const quickRow = (cmd, desc) => formatHelpRow(cmd, desc, 22, helpCols, theme.green, theme.muted);
+    const topicsLine = ["device", "agents", "api", "ssh", "openface", "maintenance", "env", "all"].map((t) => theme.soft(t)).join(theme.muted("  \xB7  "));
+    const lines = [
+      header,
+      "",
+      quickRow("nooops", "Open the interactive menu"),
+      quickRow("nooops connect", "Pair this device with your Vault"),
+      quickRow("nooops status", "Check device pairing & active scope"),
+      quickRow("nooops use owner/repo", "Select an active project scope"),
+      "",
+      `  ${theme.bold(theme.bright("More:"))} ${theme.green("nooops help <topic>")}`,
+      `  ${topicsLine}`
+    ];
+    return theme.color ? `
+${lines.join("\n")}` : lines.join("\n");
+  }
+  const sections = {
+    openface: [
+      theme.bold(theme.bright("OpenFace Witness")),
+      cmdRow("nooops connect --openface-key ID", "Pair one signing key from the Vault"),
+      cmdRow("nooops sign openface ID", "Read an OpenFace signing request from stdin")
+    ],
+    device: [
+      theme.bold(theme.bright("Setup & Pairing")),
+      cmdRow("nooops connect [--force] [--url URL]", "Pair this device via phone approval"),
+      cmdRow("nooops use <owner/repo[/env]>", "Set active project scope"),
+      cmdRow("nooops status", "Show device details and token protection level"),
+      cmdRow("nooops migrate [--keychain-only|--passphrase]", "Upgrade legacy token storage"),
+      cmdRow("nooops disconnect [--local-only] [--keep-agent-config]", "Clear local session, revoke & restore agent config")
+    ],
+    api: [
+      theme.bold(theme.bright("Using Secrets")),
+      cmdRow("nooops call <service> <METHOD> <path>", "Call an upstream API through NoOops"),
+      cmdRow("nooops local env|call <scope> <service> ...", "Direct provider execution via nooopsd"),
+      cmdRow("nooops env [--scope ...] [--shell sh|ps]", "Print env exports containing proxy token")
+    ],
+    agents: [
+      theme.bold(theme.bright("Agents & Secrets")),
+      cmdRow("nooops init [--hook-only]", "Scan for secret patterns & install Git hook"),
+      cmdRow("nooops setup [--agent claude-code|cursor|codex|opencode|all] [--dry-run]", "Install NoOops Skill & MCP for AI coding agents"),
+      cmdRow("nooops mcp", "Run MCP stdio server")
+    ],
+    ssh: [
+      theme.bold(theme.bright("SSH Access")),
+      cmdRow("nooops ssh knock [host] [--user NAME] [--url URL]", "Request phone-approved SSH access to a host"),
+      cmdRow("nooops ssh host [--strict] [--yes] [--url URL]", "Register THIS machine as an SSH host (Linux/Windows)"),
+      cmdRow("nooops ssh status [--no-probe]", "Show local SSH key and managed hosts"),
+      cmdRow("nooops ssh discover", "Scan ~/.ssh/config & known_hosts for existing servers")
+    ],
+    maintenance: [
+      theme.bold(theme.bright("Updates & Recovery")),
+      cmdRow("nooops update [--check]", "Verify and install a 2-of-3 signed CLI update"),
+      cmdRow("nooops recover <backup-file>", "Decrypt an offline backup (.nps) and print")
+    ],
+    env: [
+      theme.bold(theme.bright("Environment Variables")),
+      envRow("NOOOPS_DEVICE_TOKEN", "In-memory token fallback (less secure than keyring/daemon)"),
+      envRow("NOOOPS_URL", "Trusted server origin override when using NOOOPS_DEVICE_TOKEN"),
+      envRow("NOOOPS_SCOPE", "Active scope override (owner/repo[/env])"),
+      envRow("NOOOPS_KEYCHAIN_ONLY", "Set to 1 to forbid encrypted-file fallback"),
+      envRow("NOOOPS_SOCKET_PATH", "Override nooopsd Unix socket path"),
+      envRow("NOOOPS_DISABLE_DAEMON", "Set to 1 to bypass the Linux nooopsd service"),
+      envRow("NOOOPS_UPDATE_ENABLED", "Set to 0 to turn off the signed update check"),
+      envRow("NOOOPS_NO_UPDATE", "Set to 1 to skip startup update checks"),
+      envRow("NO_COLOR", "Set to 1 to disable colored terminal output")
+    ]
+  };
+  const selected = topic === "all" ? ["device", "agents", "api", "ssh", "openface", "maintenance", "env"] : [topic];
+  if (!selected.every((key) => Object.hasOwn(sections, key))) return formatHelpText(stream, "overview");
+  return ["", header, ...selected.map((key) => sections[key].join("\n"))].join("\n\n");
 }
-function printHelp() {
-  console.log(formatHelpText(process.stdout));
+function printHelp(topic = "overview") {
+  console.log(formatHelpText(process.stdout, topic));
 }
 async function cmdUpdate(args) {
   const theme = createCliTheme(process.stdout);
@@ -8660,8 +9004,9 @@ async function maybeAutoUpdateOnStartup(cmd, fullArgs, opts) {
 async function cmdInteractiveMenu(opts) {
   const env = opts?.env ?? process.env;
   const platform = opts?.platform ?? process.platform;
-  const theme = createCliTheme(process.stderr, env);
-  const writeErr = opts?.stderrWrite ?? ((chunk) => process.stderr.write(chunk));
+  const writeErr = opts?.stderrWrite ?? ((text) => process.stderr.write(text));
+  const isTTY = opts?.isTTY ?? Boolean(process.stderr.isTTY);
+  const theme = createCliTheme({ isTTY }, env);
   const promptLine = opts?.promptLine ?? (async (question) => {
     const rl = readline2.createInterface({ input: process.stdin, output: process.stderr });
     try {
@@ -8675,66 +9020,190 @@ async function cmdInteractiveMenu(opts) {
   const autoResolved = isPaired ? resolveAutoScope(existing.session.activeScope, existing.session.scopes ?? [], env) : { scope: null, source: "none" };
   const activeScope = autoResolved.scope;
   const hasScope = Boolean(activeScope);
-  const defaultChoice = !isPaired ? "1" : !hasScope ? "2" : "5";
-  const scopeHint = autoResolved.source === "git" ? `${activeScope} \xB7 auto-detected from git` : activeScope || "no active scope yet";
-  const statusLine = isPaired ? `${theme.ok} ${theme.green("Connected")} ${theme.muted(`(${scopeHint})`)}` : `${theme.muted("New here? Follow Get Started 1 -> 4 in order.")}`;
+  const scopeHint = autoResolved.source === "git" ? `${activeScope} \xB7 auto-detected from git` : activeScope || "no active project yet";
+  const statusLine = isPaired ? `${theme.ok} ${theme.green("Connected")} ${theme.muted(`(${scopeHint})`)}` : `${theme.amber("\u25CF")} ${theme.bright("Not connected")} ${theme.muted("\xB7 pair this device to get started")}`;
   const header = renderMascotSideBySide(
     [
       `${theme.bold(theme.bright("NoOops"))} ${theme.green("CLI")} ${theme.muted(`\xB7 v${CLI_VERSION}`)}`,
       statusLine,
-      theme.muted("Type a number, or press Enter for the highlighted next step.")
+      theme.muted("API key vault & outbound credential proxy"),
+      theme.soft("https://nooops.dev")
     ],
-    theme
+    theme,
+    opts?.columns ?? process.stderr.columns ?? 100
   );
-  const getStarted = [
-    { num: "1", title: "Connect this device", cmd: "nooops connect", desc: "Pair with your Vault via phone approval", done: isPaired },
-    { num: "2", title: "Pick a project scope", cmd: "nooops use", desc: "Choose which repo's keys to use", done: hasScope },
-    { num: "3", title: "Set up AI coding agents", cmd: "nooops setup", desc: "Wire Claude Code, Cursor, Codex, or OpenCode" },
-    { num: "4", title: "Scan repo for secrets", cmd: "nooops init", desc: "Find leaked keys & install git pre-commit hook" }
-  ];
-  const hostSupported = platform === "linux" || platform === "win32";
-  const everyday = [
-    { num: "5", title: "Check status", cmd: "nooops status", desc: "View device pairing, scope & SSH hosts" },
-    { num: "6", title: "Request SSH access", cmd: "nooops ssh knock", desc: "Knock on a registered SSH host" },
-    {
-      num: "7",
-      title: "Register THIS machine as SSH host",
-      cmd: "nooops ssh host",
-      desc: hostSupported ? "Configure sshd on THIS machine (Linux/Windows)" : `Linux/Windows Server only (unsupported on ${platform})`
-    },
-    { num: "8", title: "Check for CLI updates", cmd: "nooops update", desc: "Verify signed TUF release" },
-    { num: "9", title: "Show all commands", cmd: "nooops --help", desc: "Print full CLI reference" },
-    { num: "0", title: "Exit", cmd: "", desc: "" }
-  ];
-  const renderSection = (heading, rows) => {
-    writeErr(`  ${theme.bold(theme.bright(heading))}
-`);
-    for (const item of rows) {
-      const isDefault = item.num === defaultChoice;
-      const badgeRaw = isDefault ? !isPaired || !hasScope ? " [next]" : " [default]" : item.done ? " [done]" : "";
-      const badgeStyled = isDefault ? ` ${theme.green(badgeRaw.trim())}` : item.done ? ` ${theme.muted("[done]")}` : "";
-      const rawLabel = `${item.title}${badgeRaw}`;
-      const padLabel = Math.max(2, 36 - rawLabel.length);
-      const numStyled = item.done ? theme.muted(`${item.num})`) : theme.green(`${item.num})`);
-      const titleStyled = item.done ? theme.muted(item.title) : theme.bright(item.title);
-      const cmdPart = item.cmd ? `${theme.green(item.cmd.padEnd(18))}` : "";
-      const descPart = item.desc ? `  ${theme.muted(item.desc)}` : "";
-      writeErr(`  ${numStyled} ${titleStyled}${badgeStyled}${" ".repeat(padLabel)}${cmdPart}${descPart}
-`);
-    }
-    writeErr("\n");
-  };
   writeErr(`
 ${header}
 
 `);
-  renderSection("Get Started (Recommended order)", getStarted);
-  renderSection("Everyday Tools", everyday);
-  const raw = (await promptLine(`  Select [0-9] (Enter for ${defaultChoice}): `)).trim().toLowerCase();
-  const choice = raw === "" ? defaultChoice : raw;
-  if (choice === "0" || choice === "q" || choice === "quit" || choice === "exit") {
-    return;
+  const connect = {
+    label: "Connect this device",
+    badge: isPaired ? "[done]" : "[next]",
+    badgeTone: isPaired ? "muted" : "green",
+    muted: isPaired,
+    command: "nooops connect",
+    description: "Pair with your Vault via phone approval",
+    action: "connect"
+  };
+  const project = {
+    label: "Choose a project",
+    badge: isPaired && !hasScope ? "[next]" : hasScope ? "[done]" : void 0,
+    badgeTone: isPaired && !hasScope ? "green" : "muted",
+    muted: hasScope,
+    command: "nooops use",
+    description: "Choose which repo's keys to use",
+    action: "project"
+  };
+  const check = {
+    label: "Check status",
+    badge: isPaired && hasScope ? "[default]" : void 0,
+    badgeTone: "green",
+    command: "nooops status",
+    description: "View device pairing, scope & SSH hosts",
+    action: "status"
+  };
+  const next = !isPaired ? connect : !hasScope ? project : check;
+  const hostSupported = platform === "linux" || platform === "win32";
+  const ssh = [
+    {
+      label: "Request SSH access",
+      command: "nooops ssh knock",
+      description: "Knock on a registered SSH host",
+      action: "knock"
+    }
+  ];
+  if (hostSupported) {
+    ssh.push({
+      label: "Register this computer as a host",
+      command: "nooops ssh host",
+      description: "Configure sshd on this machine",
+      action: "host"
+    });
   }
+  const groups = [
+    {
+      title: "Device and project",
+      summary: "Connect, switch project, check status",
+      items: [connect, project, check]
+    },
+    {
+      title: "Agents and secrets",
+      summary: "AI coding agents, secret scan & Git hook",
+      items: [
+        {
+          label: "Set up AI agents",
+          command: "nooops setup",
+          description: "Wire Claude Code, Cursor, Codex, or OpenCode",
+          action: "setup"
+        },
+        {
+          label: "Scan a repo and add the Git hook",
+          command: "nooops init",
+          description: "Find leaked keys & install pre-commit hook",
+          action: "init"
+        }
+      ]
+    },
+    {
+      title: "SSH access",
+      summary: hostSupported ? "Request SSH access, register host" : "Request SSH access",
+      items: ssh
+    },
+    {
+      title: "OpenFace witness",
+      summary: "Pair a signing key, signing commands",
+      items: [
+        {
+          label: "Pair a signing key",
+          command: "nooops connect --openface-key",
+          description: "Pair one Vault Ed25519 witness key",
+          action: "pair"
+        },
+        {
+          label: "Show signing commands",
+          command: "nooops help openface",
+          description: "View OpenFace witness usage & stdin format",
+          action: "signHelp"
+        }
+      ]
+    },
+    {
+      title: "Maintenance and help",
+      summary: "Check for updates, full CLI reference",
+      items: [
+        {
+          label: "Check for updates",
+          command: "nooops update --check",
+          description: "Verify signed TUF release",
+          action: "update"
+        },
+        {
+          label: "Show all commands",
+          command: "nooops --help",
+          description: "Print full CLI reference",
+          action: "help"
+        }
+      ]
+    }
+  ];
+  const mainItems = [
+    {
+      label: next.label,
+      badge: !isPaired || !hasScope ? "[next]" : "[default]",
+      badgeTone: "green",
+      command: next.command,
+      description: next.description
+    },
+    ...groups.map((group, idx) => ({
+      label: group.title,
+      submenu: true,
+      description: group.summary,
+      gapBefore: idx === 0
+    })),
+    { label: "Quit", muted: true, gapBefore: true }
+  ];
+  const surface = createMenuSurface();
+  let selected = 0;
+  let choice = null;
+  try {
+    while (true) {
+      const picked = await selectOption(
+        "Recommended & Tasks",
+        mainItems,
+        { ...opts, surface, clearOnFinish: false, hint: "\u2191\u2193 Move \xB7 Enter/\u2192 Open \xB7 Esc Quit" },
+        selected
+      );
+      if (typeof picked !== "number" || picked === mainItems.length - 1) return;
+      if (picked === 0) {
+        choice = next.action;
+        break;
+      }
+      selected = picked;
+      const group = groups[picked - 1];
+      const actions = [
+        ...group.items,
+        { label: "\u2190 Back", muted: true, gapBefore: true }
+      ];
+      const action = await selectOption(
+        `NoOops \u203A ${group.title}`,
+        actions,
+        {
+          ...opts,
+          surface,
+          clearOnFinish: false,
+          allowLeftBack: true,
+          hint: "\u2191\u2193 Move \xB7 Enter Select \xB7 \u2190/Esc Back"
+        }
+      );
+      if (action === "quit") return;
+      if (action === "back" || action === group.items.length) continue;
+      choice = group.items[action].action;
+      break;
+    }
+  } finally {
+    clearMenuSurface(surface, writeErr, isTTY);
+  }
+  if (!choice) return;
   const run = opts?.dispatch ?? (async (subCmd, subArgs) => {
     switch (subCmd) {
       case "connect":
@@ -8759,63 +9228,115 @@ ${header}
         await cmdUpdate(subArgs);
         break;
       case "help":
-        printHelp();
+        printHelp(subArgs[0] ?? "all");
         break;
     }
   });
   switch (choice) {
-    case "1":
-      await run("connect", []);
-      break;
-    case "2": {
-      const scopes = existing.session?.scopes ?? [];
-      if (scopes.length > 0) {
-        writeErr(`
-  ${theme.muted("Allowed repos:")}
-`);
-        scopes.forEach((s, idx) => {
-          writeErr(`    ${theme.green(`${idx + 1})`)} ${theme.soft(sanitizeSingleLineText(s))}
-`);
-        });
-        const pick = (await promptLine(`  Choose [1-${scopes.length}] or enter owner/repo: `)).trim();
-        const numPick = Number(pick);
-        const chosen = Number.isInteger(numPick) && numPick >= 1 && numPick <= scopes.length ? scopes[numPick - 1] : pick;
-        if (chosen) await run("use", [chosen]);
-      } else {
-        const entered = (await promptLine(`  Scope (owner/repo): `)).trim();
-        if (entered) await run("use", [entered]);
-      }
+    case "pair": {
+      const id = (await promptLine("  Signing Key ID from the Vault (Enter to cancel) ")).trim();
+      if (id) await run("connect", ["--openface-key", id]);
       break;
     }
-    case "3":
+    case "signHelp":
+      await run("help", ["openface"]);
+      break;
+    case "connect":
+      await run("connect", []);
+      break;
+    case "project": {
+      const scopes = (existing.session?.scopes ?? []).filter((scope) => scope.includes("/"));
+      if (scopes.length) {
+        const scopeItems = [
+          ...scopes.map((scope) => ({
+            label: scope,
+            badge: scope === activeScope ? "[active]" : void 0,
+            badgeTone: "green"
+          })),
+          { label: "Enter another project\u2026", muted: true, gapBefore: true }
+        ];
+        const picked = await selectOption(
+          "Choose a project",
+          scopeItems,
+          { ...opts, hint: "\u2191\u2193 Move \xB7 Enter Select \xB7 Esc Cancel" }
+        );
+        if (typeof picked !== "number") return;
+        if (picked < scopes.length) {
+          await run("use", [scopes[picked]]);
+          break;
+        }
+      }
+      const entered = (await promptLine("  Project (owner/repo) ")).trim();
+      if (entered) await run("use", [entered]);
+      break;
+    }
+    case "setup":
       await run("setup", []);
       break;
-    case "4":
+    case "init":
       await run("init", []);
       break;
-    case "5":
+    case "status":
       await run("status", []);
       await run("ssh", ["status", "--no-probe"]);
       break;
-    case "6": {
+    case "knock": {
       const host = (await promptLine(`  Host alias (optional, Enter to choose on phone): `)).trim();
       await run("ssh", host ? ["knock", host] : ["knock"]);
       break;
     }
-    case "7":
+    case "host":
       await run("ssh", ["host"]);
       break;
-    case "8":
+    case "update":
       await run("update", ["--check"]);
       break;
-    case "9":
+    case "help":
       await run("help", []);
       break;
-    default:
-      writeErr(`  ${theme.amber(`Unknown option "${choice}".`)} Run ${theme.green("nooops --help")} for all commands.
-`);
-      break;
   }
+}
+var signingKeyPattern = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/;
+async function signOpenFace(args) {
+  const [preset, keyId] = args;
+  if (args.length !== 2 || preset !== "openface" || !keyId || !signingKeyPattern.test(keyId)) {
+    throw new Error("Usage: nooops sign openface KEY_ID < request.json");
+  }
+  let input = "";
+  process.stdin.setEncoding("utf8");
+  for await (const chunk of process.stdin) {
+    input += chunk;
+    if (input.length > 8192) throw new Error("OpenFace request too large.");
+  }
+  const request = JSON.parse(input);
+  const digest = request?.canonical_digest_hex;
+  if (request?.version !== 1 || request.purpose !== "openface-witness-attestation" || typeof request.witness_id !== "string" || !/^[A-Za-z0-9._-]{1,64}$/.test(request.witness_id) || typeof digest !== "string" || !/^[a-f0-9]{64}$/.test(digest)) {
+    throw new Error("Invalid OpenFace signing request.");
+  }
+  const meta = await loadSessionMetadata();
+  let result;
+  if (meta.tokenStorage === "systemd-daemon") {
+    const socket = resolveDaemonSocketPath(process.env);
+    if (!socket) throw new Error("No daemon socket configured.");
+    const response = await daemonRequest(socket, "sign_openface", { keyId, digest });
+    if (response.status !== 200) throw new Error(`OpenFace signing failed (HTTP ${response.status}).`);
+    result = JSON.parse(response.body);
+  } else {
+    const session = await loadSession();
+    const response = await fetchNoRedirects(`${session.url}/api/sign/${keyId}`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${session.deviceToken}`, "content-type": "application/json" },
+      body: JSON.stringify({ digest_hex: digest }),
+      signal: AbortSignal.timeout(2e4)
+    }, { redactToken: session.deviceToken, rejectRedirects: true });
+    if (!response.ok) throw new Error(`OpenFace signing failed (HTTP ${response.status}).`);
+    result = await response.json();
+  }
+  if (result?.preset !== "openface-witness" || result.key_id !== keyId || result.digest_hex !== digest || result.witness_id !== request.witness_id) {
+    throw new Error("Unexpected OpenFace signing response.");
+  }
+  const { witness_id, public_key_hex, signed_at, signature_hex, signature_v2_hex } = result;
+  console.log(JSON.stringify({ witness_id, public_key_hex, signed_at, signature_hex, signature_v2_hex }));
 }
 async function main() {
   const [cmd, ...args] = process.argv.slice(2);
@@ -8824,7 +9345,25 @@ async function main() {
     return;
   }
   if (cmd === "--help" || cmd === "-h" || cmd === "help" || args.includes("--help") || args.includes("-h")) {
-    printHelp();
+    const topics = {
+      connect: "device",
+      status: "device",
+      use: "device",
+      disconnect: "device",
+      migrate: "device",
+      local: "api",
+      call: "api",
+      env: "api",
+      ssh: "ssh",
+      sign: "openface",
+      setup: "agents",
+      mcp: "agents",
+      init: "agents",
+      update: "maintenance",
+      recover: "maintenance"
+    };
+    const topic = cmd === "help" || cmd === "--help" || cmd === "-h" ? args[0] : cmd && Object.hasOwn(topics, cmd) ? topics[cmd] : void 0;
+    printHelp(topic);
     return;
   }
   if (cmd === "local") {
@@ -8840,6 +9379,7 @@ async function main() {
     console.log(exports.split("\n").filter((line) => line.startsWith("export " + service.toUpperCase() + "_")).join("\n"));
     return;
   }
+  if (cmd === "sign") return signOpenFace(args);
   await maybeAutoUpdateOnStartup(cmd, process.argv.slice(2));
   switch (cmd) {
     case "connect":

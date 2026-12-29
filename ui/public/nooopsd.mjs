@@ -731,7 +731,7 @@ export async function createNooopsDaemon(opts = {}) {
 
   async function handleRpc(op, params = {}) {
     if (op === "health") {
-      return { running: true, protectionMode, version: "0.1.15" };
+      return { running: true, protectionMode, version: "0.1.16", openFaceSigning: true };
     }
 
     if (op === "identify") {
@@ -817,7 +817,7 @@ export async function createNooopsDaemon(opts = {}) {
       };
     }
 
-    if (op === "call") {
+    if (op === "call" || op === "sign_openface") {
       const { creds, corrupt } = readCredsSafe();
       if (corrupt) {
         throw new Error(
@@ -825,17 +825,26 @@ export async function createNooopsDaemon(opts = {}) {
         );
       }
       if (!creds) throw new Error("Not paired. Run `nooops connect` first.");
-      const method = String(params.method ?? "GET").toUpperCase();
-      if (!ALLOWED_METHODS.has(method)) {
-        throw new Error(`Disallowed HTTP method "${method}".`);
-      }
-      validateScope(params.scope);
-      if (!daemonPermitsScope(creds.scopes, params.scope)) {
-        throw new Error(`Scope "${params.scope}" is not granted to this paired device.`);
-      }
-      const targetUrl = buildCallUrl(creds.serverUrl, params.scope, params.service, params.path);
       const headers = { authorization: `Bearer ${creds.deviceToken}` };
-      const body = typeof params.body === "string" && params.body.length > 0 ? params.body : undefined;
+      let method, targetUrl, body;
+      if (op === "sign_openface") {
+        if (typeof params.keyId !== "string" || !/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(params.keyId) ||
+            typeof params.digest !== "string" || !/^[a-f0-9]{64}$/.test(params.digest)) {
+          throw new Error("Invalid OpenFace signing request.");
+        }
+        method = "POST";
+        targetUrl = `${creds.serverUrl}/api/sign/${params.keyId}`;
+        body = JSON.stringify({ digest_hex: params.digest });
+      } else {
+        method = String(params.method ?? "GET").toUpperCase();
+        if (!ALLOWED_METHODS.has(method)) throw new Error(`Disallowed HTTP method "${method}".`);
+        validateScope(params.scope);
+        if (!daemonPermitsScope(creds.scopes, params.scope)) {
+          throw new Error(`Scope "${params.scope}" is not granted to this paired device.`);
+        }
+        targetUrl = buildCallUrl(creds.serverUrl, params.scope, params.service, params.path);
+        body = typeof params.body === "string" && params.body.length > 0 ? params.body : undefined;
+      }
       if (body) headers["content-type"] = "application/json";
 
       let resp;
