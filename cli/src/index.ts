@@ -1797,8 +1797,9 @@ async function cmdMigrate(args: string[]): Promise<void> {
   }
 }
 
-async function cmdEnv(args: string[]): Promise<void> {
-  const meta = await loadSessionMetadata();
+export async function cmdEnv(args: string[], opts?: SessionRuntimeOptions): Promise<void> {
+  let allowDeviceToken = false;
+  const meta = await loadSessionMetadata(opts);
   const errTheme = createCliTheme(process.stderr);
   let scope = meta.activeScope;
   let shell: "sh" | "powershell" = process.platform === "win32" ? "powershell" : "sh";
@@ -1810,16 +1811,22 @@ async function cmdEnv(args: string[]): Promise<void> {
         throw new Error('Invalid --shell value. Expected "sh" or "powershell".');
       }
       shell = val;
+    } else if (args[i] === "--allow-device-token") {
+      allowDeviceToken = true;
+    } else {
+      throw new Error("Usage: nooops env [--scope owner/repo] [--shell sh|powershell] [--allow-device-token]");
     }
   }
   if (!scope) {
     throw new Error("No active scope set. Run `nooops use <owner/repo>` or pass `--scope owner/repo`.");
   }
+  scope = scope.trim();
+  validateScope(scope);
   let output: string;
   if (meta.tokenStorage === "systemd-daemon") {
-    const socketPath = resolveDaemonSocketPath(process.env);
+    const socketPath = resolveDaemonSocketPath(opts?.env, opts?.daemonSocketPath);
     if (!socketPath) throw new Error("nooopsd socket path is disabled.");
-    const minted = await daemonRequest<DaemonMintLocalEnvResult>(socketPath, "mint_local_env", { scope });
+    const minted = await daemonRequest<DaemonMintLocalEnvResult>(socketPath, "mint_local_env", { scope }, undefined, buildDaemonRpcOpts(opts));
     output = buildEnvExports(minted.localBaseUrl, minted.scope, minted.localToken, shell);
     if (process.stderr.isTTY) {
       const note = wrapMessage(
@@ -1831,7 +1838,13 @@ async function cmdEnv(args: string[]): Promise<void> {
       for (const line of note.slice(1)) console.error(errTheme.muted(line));
     }
   } else {
-    const sess = await loadSession();
+    if (!allowDeviceToken) {
+      throw new Error(
+        "Device token export blocked. Programs in this shell could use every granted scope. " +
+        "Use nooops call, nooops mcp or a nooopsd session. To accept this risk in a trusted shell, run nooops env --allow-device-token.",
+      );
+    }
+    const sess = await loadSession(opts);
     output = buildEnvExports(sess.url, scope, sess.deviceToken, shell);
     console.error(
       process.stderr.isTTY
@@ -1841,13 +1854,11 @@ async function cmdEnv(args: string[]): Promise<void> {
   }
   process.stdout.write(`${output}\n`);
   if (process.stderr.isTTY) {
-    console.error(
-      errTheme.muted(
-        shell === "powershell"
-          ? "\n# Apply in PowerShell: nooops env | Out-String | Invoke-Expression"
-          : '\n# Apply in shell: eval "$(nooops env)"',
-      ),
-    );
+    const flag = meta.tokenStorage === "systemd-daemon" ? "" : " --allow-device-token";
+    const command = `nooops env --scope ${scope} --shell ${shell}${flag}`;
+    console.error(errTheme.muted(shell === "powershell"
+      ? `\n# Apply in PowerShell: $exports = ${command} | Out-String; if ($LASTEXITCODE -eq 0) { Invoke-Expression $exports }`
+      : `\n# Apply in shell: exports="$(${command})" && eval "$exports" && unset exports`));
   }
 }
 
@@ -2462,7 +2473,8 @@ export function formatHelpText(
       theme.bold(theme.bright("Using Secrets")),
       cmdRow("nooops call <service> <METHOD> <path>", "Call an upstream API through NoOops"),
       cmdRow("nooops local env|call <scope> <service> ...", "Direct provider execution via nooopsd"),
-      cmdRow("nooops env [--scope ...] [--shell sh|ps]", "Print env exports containing proxy token"),
+      cmdRow("nooops env [--scope ...] [--shell sh|powershell]", "Export a short-lived nooopsd token"),
+      cmdRow("nooops env --allow-device-token", "Allow full device token export outside nooopsd"),
     ],
     agents: [
       theme.bold(theme.bright("Agents & Secrets")),

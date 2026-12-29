@@ -4,6 +4,13 @@ All notable changes to NoOops Community Edition are documented in this file.
 
 ## [Unreleased]
 
+## [0.1.19] - 2026-12-29
+
+- Outside a daemon session, `nooops env` now requires `--allow-device-token` on each invocation. Check the exit status before applying exports. This flag shares the full device token across all granted scopes.
+- Device pairing now supports a daily spend cap for metered proxy calls and an optional GitHub REST path restriction for the selected repository. Held requests recheck limits and service settings after approval.
+- Vault and Settings require confirmation of the exact HTTPS destination when creating a custom service or changing its URL. Backup restore asks for review of new service URLs and preserves existing service definitions.
+- Self-hosted Workers need database migration `0038_device_controls.sql` before upgrading. API clients creating custom services or changing their URLs must send `confirm_base_url`. See the README for the updated restore flow.
+
 ## [0.1.18] - 2026-12-29
 
 - The CLI verifies both OpenFace witness signatures before returning them. Use a dedicated signing key with v1 and v2 compatibility enabled.

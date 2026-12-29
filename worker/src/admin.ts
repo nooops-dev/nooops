@@ -122,6 +122,7 @@ adminRoutes.get("/catalogue", async (c) => {
 });
 
 interface CustomServicePayload {
+  confirm_base_url?: string;
   name?: string;
   base_url?: string;
   auth_header?: string;
@@ -228,6 +229,12 @@ async function countCustomServiceUsage(db: D1Database, adminId: string, serviceI
   return Number(inUse?.count ?? 0);
 }
 
+function serviceAuthChanged(previous: ServiceDef, next: ServiceDef): boolean {
+  return previous.auth_in !== next.auth_in ||
+    previous.auth_header !== next.auth_header ||
+    (previous.auth_prefix ?? "") !== (next.auth_prefix ?? "");
+}
+
 adminRoutes.post("/services", async (c) => {
   const admin = c.get("admin");
   const body = (await c.req.json().catch(() => null)) as CustomServicePayload | null;
@@ -235,6 +242,9 @@ adminRoutes.post("/services", async (c) => {
   if (!parsed.ok) return c.json({ error: parsed.error }, 400);
   if (isNoOopsHost(new URL(parsed.service.base_url).hostname, c.env.APP_ORIGIN, new URL(c.req.url).host)) {
     return c.json({ error: "NoOops itself cannot be added as a service" }, 400);
+  }
+  if (body?.confirm_base_url !== parsed.service.base_url) {
+    return c.json({ error: "Confirm the exact HTTPS destination including its path before saving" }, 400);
   }
   await c.env.DB.prepare("INSERT INTO custom_services (id, owner_admin_id, config_json, created_at) VALUES (?, ?, ?, ?)")
     .bind(parsed.service.id, admin.adminId, JSON.stringify(parsed.service), Math.floor(Date.now() / 1000)).run();
@@ -246,7 +256,6 @@ adminRoutes.patch("/services/:id", async (c) => {
   const ip = clientIp(c.req.raw);
   const serviceId = c.req.param("id");
   const body = (await c.req.json().catch(() => null)) as (CustomServicePayload & {
-    confirm_origin?: string;
     totp_code?: string;
   }) | null;
 
@@ -266,22 +275,12 @@ adminRoutes.patch("/services/:id", async (c) => {
   }
 
   const oldService = JSON.parse(existing.config_json) as ServiceDef;
-  const oldOrigin = new URL(oldService.base_url).origin;
-  const newOrigin = new URL(parsed.service.base_url).origin;
-  const originChanged = oldOrigin !== newOrigin;
-  const inUseCount = originChanged ? await countCustomServiceUsage(c.env.DB, admin.adminId, serviceId) : 0;
-
-  if (originChanged && inUseCount > 0 && body?.confirm_origin !== newOrigin) {
-    return c.json({ error: "Confirm the new destination host before saving" }, 400);
+  const baseUrlChanged = oldService.base_url !== parsed.service.base_url;
+  if (baseUrlChanged && body?.confirm_base_url !== parsed.service.base_url) {
+    return c.json({ error: "Confirm the exact HTTPS destination including its path before saving" }, 400);
   }
 
-  const baseUrlChanged = oldService.base_url !== parsed.service.base_url;
-  const authChanged =
-    oldService.auth_in !== parsed.service.auth_in ||
-    (oldService.auth_header ?? "") !== (parsed.service.auth_header ?? "") ||
-    (oldService.auth_prefix ?? "") !== (parsed.service.auth_prefix ?? "");
-
-  if (baseUrlChanged || authChanged) {
+  if (baseUrlChanged || serviceAuthChanged(oldService, parsed.service)) {
     if (!body?.totp_code) {
       return c.json(
         { error: "Fresh 6-digit authenticator code required to change destination URL or authentication settings" },
@@ -293,9 +292,12 @@ adminRoutes.patch("/services/:id", async (c) => {
     if (!stepUp.ok) return c.json({ error: stepUp.error }, stepUp.status);
   }
 
-  await c.env.DB.prepare("UPDATE custom_services SET config_json = ? WHERE id = ? AND owner_admin_id = ?")
-    .bind(JSON.stringify(parsed.service), serviceId, admin.adminId)
-    .run();
+  const saved = await c.env.DB.prepare(
+    "UPDATE custom_services SET config_json = ? WHERE id = ? AND owner_admin_id = ? AND config_json = ?",
+  ).bind(JSON.stringify(parsed.service), serviceId, admin.adminId, existing.config_json).run();
+  if (saved.meta.changes !== 1) {
+    return c.json({ error: "Service changed during approval. Reload and review the destination again." }, 409);
+  }
 
   await recordAudit({
     db: c.env.DB,
@@ -1250,6 +1252,8 @@ adminRoutes.post("/device/approve", async (c) => {
     policy_preset?: DevicePolicyPreset;
     allowed_services?: string[] | null;
     daily_call_limit?: number | null;
+    daily_spend_limit_micro_usd?: number | null;
+    github_repo_only?: boolean;
     ssh_host_id?: string;
     ssh_linux_user?: string;
     ssh_slug?: string;
@@ -1462,6 +1466,12 @@ adminRoutes.post("/device/approve", async (c) => {
     dailyCallLimit = parsed.value;
   }
 
+  if (body.github_repo_only !== undefined && typeof body.github_repo_only !== "boolean") {
+    return c.json({ error: "github_repo_only must be a boolean" }, 400);
+  }
+  const spendCap = parseNonNegativeIntOrNull(body.daily_spend_limit_micro_usd ?? null, "daily_spend_limit_micro_usd");
+  if (!spendCap.ok) return c.json({ error: spendCap.error }, 400);
+
   const kek = await importKekForVersion(c.env);
   const stepUp = await verifyAdminTotpStepUp(c.env.DB, kek, admin.adminId, body.totp_code, { env: c.env });
   if (!stepUp.ok) return c.json({ error: stepUp.error }, stepUp.status);
@@ -1470,7 +1480,7 @@ adminRoutes.post("/device/approve", async (c) => {
     `UPDATE device_requests
      SET status = 'approved', scopes_json = ?, ttl_seconds = ?, max_calls = ?,
          policy_preset = ?, allowed_services_json = ?, daily_call_limit = ?,
-         approved_by_admin_id = ?, approved_at = ?
+         daily_spend_limit_micro_usd = ?, github_repo_only = ?, approved_by_admin_id = ?, approved_at = ?
      WHERE user_code = ? AND status = 'pending' AND kind = 'device' AND expires_at >= ?
        AND (target_admin_id IS NULL OR target_admin_id = ?)`,
   )
@@ -1481,6 +1491,8 @@ adminRoutes.post("/device/approve", async (c) => {
       policyPreset,
       allowedServicesJson,
       dailyCallLimit,
+      spendCap.value,
+      body.github_repo_only ? 1 : 0,
       admin.adminId,
       nowSec,
       normalizedCode,
@@ -1563,7 +1575,7 @@ adminRoutes.get("/devices", async (c) => {
     `SELECT id, name, os, scopes_json, ip_created, last_ip, last_seen_at, expires_at,
             max_calls, calls_used, policy_preset, allowed_services_json,
             daily_call_limit, daily_calls_used, daily_calls_day,
-            daily_spend_limit_micro_usd, daily_spend_used_micro_usd, daily_spend_day,
+            github_repo_only, daily_spend_limit_micro_usd, daily_spend_used_micro_usd, daily_spend_day,
             storage_backend, cli_version,
             revoked_at, created_at, quiet_deny_until
      FROM devices WHERE owner_admin_id = ? ORDER BY created_at DESC`,
@@ -1591,6 +1603,7 @@ adminRoutes.patch("/devices/:id", async (c) => {
     allowed_services?: string[] | null;
     daily_call_limit?: number | null;
     daily_spend_limit_micro_usd?: number | null;
+    github_repo_only?: boolean;
     reset_calls?: boolean;
     totp_code?: string;
   } | null;
@@ -1598,7 +1611,7 @@ adminRoutes.patch("/devices/:id", async (c) => {
   const existing = await c.env.DB.prepare(
     `SELECT id, name, scopes_json, expires_at, max_calls, calls_used,
             policy_preset, allowed_services_json, daily_call_limit, daily_calls_used, daily_calls_day,
-            daily_spend_limit_micro_usd, daily_spend_used_micro_usd, daily_spend_day,
+            github_repo_only, daily_spend_limit_micro_usd, daily_spend_used_micro_usd, daily_spend_day,
             revoked_at
      FROM devices WHERE id = ? AND owner_admin_id = ?`,
   )
@@ -1615,6 +1628,7 @@ adminRoutes.patch("/devices/:id", async (c) => {
       daily_call_limit: number | null;
       daily_calls_used: number;
       daily_calls_day: string | null;
+      github_repo_only: number;
       daily_spend_limit_micro_usd: number | null;
       daily_spend_used_micro_usd: number;
       daily_spend_day: string | null;
@@ -1733,6 +1747,13 @@ adminRoutes.patch("/devices/:id", async (c) => {
   const maxCallsWeakened = capWeakened(existing.max_calls, nextMaxCalls);
   const dailyCallLimitWeakened = capWeakened(existing.daily_call_limit, nextDailyCallLimit);
   const dailySpendLimitWeakened = capWeakened(existing.daily_spend_limit_micro_usd, nextDailySpendLimit);
+  if (body?.github_repo_only !== undefined && typeof body.github_repo_only !== "boolean") {
+    return c.json({ error: "github_repo_only must be a boolean" }, 400);
+  }
+  const githubRepoOnly = body?.github_repo_only === undefined ? existing.github_repo_only : Number(body.github_repo_only);
+  if (body?.reset_calls !== undefined && typeof body.reset_calls !== "boolean") {
+    return c.json({ error: "reset_calls must be a boolean" }, 400);
+  }
   const resetCallsRequested = body?.reset_calls === true;
   const expiryWeakened =
     existing.expires_at !== null &&
@@ -1745,6 +1766,7 @@ adminRoutes.patch("/devices/:id", async (c) => {
     maxCallsWeakened ||
     dailyCallLimitWeakened ||
     dailySpendLimitWeakened ||
+    (existing.github_repo_only === 1 && githubRepoOnly === 0) ||
     resetCallsRequested ||
     expiryWeakened;
 
@@ -1757,33 +1779,27 @@ adminRoutes.patch("/devices/:id", async (c) => {
     if (!stepUp.ok) return c.json({ error: stepUp.error }, stepUp.status);
   }
 
-  const nextCallsUsed = body?.reset_calls ? 0 : existing.calls_used;
-  const nextDailyCallsUsed = body?.reset_calls ? 0 : existing.daily_calls_used;
-  const nextDailyCallsDay = body?.reset_calls ? null : existing.daily_calls_day;
-
-  await c.env.DB.prepare(
+  // Leave live counters alone unless an authenticated reset was requested.
+  // Compare the policy we authorized so a concurrent tightening cannot be undone.
+  const updated = await c.env.DB.prepare(
     `UPDATE devices
-     SET name = ?, scopes_json = ?, expires_at = ?, max_calls = ?, calls_used = ?,
+     SET name = ?, scopes_json = ?, expires_at = ?, max_calls = ?,
          policy_preset = ?, allowed_services_json = ?, daily_call_limit = ?,
-         daily_calls_used = ?, daily_calls_day = ?, daily_spend_limit_micro_usd = ?
-     WHERE id = ? AND owner_admin_id = ?`,
-  )
-    .bind(
-      nextName,
-      nextScopesJson,
-      nextExpiresAt,
-      nextMaxCalls,
-      nextCallsUsed,
-      nextPolicyPreset,
-      nextAllowedServicesJson,
-      nextDailyCallLimit,
-      nextDailyCallsUsed,
-      nextDailyCallsDay,
-      nextDailySpendLimit,
-      id,
-      admin.adminId,
-    )
-    .run();
+         daily_spend_limit_micro_usd = ?, github_repo_only = ?
+         ${resetCallsRequested ? ", calls_used = 0, daily_calls_used = 0, daily_calls_day = NULL" : ""}
+     WHERE id = ? AND owner_admin_id = ? AND revoked_at IS NULL
+       AND scopes_json = ? AND expires_at IS ? AND max_calls IS ?
+       AND policy_preset IS ? AND allowed_services_json IS ? AND daily_call_limit IS ?
+       AND daily_spend_limit_micro_usd IS ? AND github_repo_only = ?
+     RETURNING calls_used, daily_calls_used, daily_calls_day, daily_spend_used_micro_usd, daily_spend_day`,
+  ).bind(
+    nextName, nextScopesJson, nextExpiresAt, nextMaxCalls, nextPolicyPreset, nextAllowedServicesJson,
+    nextDailyCallLimit, nextDailySpendLimit, githubRepoOnly, id, admin.adminId,
+    existing.scopes_json, existing.expires_at, existing.max_calls, existing.policy_preset,
+    existing.allowed_services_json, existing.daily_call_limit, existing.daily_spend_limit_micro_usd,
+    existing.github_repo_only,
+  ).first();
+  if (!updated) return c.json({ error: "Device policy changed. Reload before editing access." }, 409);
 
   await recordAudit({
     db: c.env.DB,
@@ -1807,15 +1823,12 @@ adminRoutes.patch("/devices/:id", async (c) => {
     scopes: JSON.parse(nextScopesJson) as string[],
     expires_at: nextExpiresAt,
     max_calls: nextMaxCalls,
-    calls_used: nextCallsUsed,
+    ...updated,
+    github_repo_only: githubRepoOnly,
     policy_preset: nextPolicyPreset,
     allowed_services: nextAllowedServicesJson ? (JSON.parse(nextAllowedServicesJson) as string[]) : null,
     daily_call_limit: nextDailyCallLimit,
-    daily_calls_used: nextDailyCallsUsed,
-    daily_calls_day: nextDailyCallsDay,
     daily_spend_limit_micro_usd: nextDailySpendLimit,
-    daily_spend_used_micro_usd: existing.daily_spend_used_micro_usd,
-    daily_spend_day: existing.daily_spend_day,
   });
 });
 
@@ -2137,7 +2150,7 @@ adminRoutes.post("/backup/restore", async (c) => {
     totp_code?: string;
     bundle?: BackupBundle;
     confirm_legacy_openface?: boolean;
-    confirm_origin_changes?: boolean;
+    confirm_service_urls?: string[];
   } | null;
   if (!body?.passphrase || !body.bundle || !body.totp_code) {
     return c.json({ error: "Backup file, passphrase, and 6-digit authenticator code are required" }, 400);
@@ -2421,7 +2434,7 @@ adminRoutes.post("/backup/restore", async (c) => {
         myCustomServicesById.set(cs.id, parsedCs);
       }
     } catch {
-      // ignore corrupt existing row unless overwritten
+      // A conflicting restore must fail closed for an unreadable existing service.
     }
   }
   const myCustomServiceIds = new Set<string>((myCustomServicesRes.results ?? []).map((cs) => cs.id));
@@ -2430,6 +2443,7 @@ adminRoutes.post("/backup/restore", async (c) => {
     serviceDefById.set(id, def);
   }
   const customServiceIdMap = new Map<string, string>();
+  const newDestinations = new Set<string>();
   const reqHost = new URL(c.req.url).host;
 
   for (const cs of restoredCustomServices) {
@@ -2461,45 +2475,42 @@ adminRoutes.post("/backup/restore", async (c) => {
       return c.json({ error: "Custom service in backup cannot target NoOops itself" }, 400);
     }
 
-    // M14: Block unconfirmed origin changes on existing custom services that have active secrets
-    const existingDef = myCustomServicesById.get(targetCustomId);
-    if (existingDef && typeof existingDef.base_url === "string") {
-      let oldOrigin: string | null = null;
-      try {
-        oldOrigin = new URL(existingDef.base_url).origin;
-      } catch {
-        oldOrigin = null;
-      }
-      const newOrigin = new URL(validated.service.base_url).origin;
-      if (oldOrigin && oldOrigin !== newOrigin) {
-        const inUseCount = await countCustomServiceUsage(c.env.DB, admin.adminId, targetCustomId);
-        if (inUseCount > 0 && body.confirm_origin_changes !== true) {
-          return c.json(
-            {
-              error: "origin_change_confirmation_required",
-              code: "origin_change_confirmation_required",
-              message: `Custom service "${validated.service.name}" changes destination origin from ${oldOrigin} to ${newOrigin} while ${inUseCount} secret(s) use it. Pass confirm_origin_changes: true to confirm.`,
-              service_id: targetCustomId,
-              old_origin: oldOrigin,
-              new_origin: newOrigin,
-            },
-            409,
-          );
-        }
-      }
+    // Restore cannot authorize routing changes. Keep the live definition, including
+    // concurrent edits, and require the normal service editor for any change.
+    if (customServiceIdMap.has(cs.id)) {
+      return c.json({ error: "Duplicate custom service in backup" }, 400);
     }
-
+    customServiceIdMap.set(cs.id, targetCustomId);
+    if (myCustomServiceIds.has(targetCustomId)) {
+      const live = myCustomServicesById.get(targetCustomId);
+      if (!live || live.base_url !== validated.service.base_url || serviceAuthChanged(live, validated.service)) {
+        return c.json({
+          error: "Backup destination or authentication differs from the saved service. Review it in Your services before restoring.",
+          code: "service_routing_conflict",
+          service_id: targetCustomId,
+        }, 409);
+      }
+      continue;
+    }
+    newDestinations.add(validated.service.base_url);
     myCustomServiceIds.add(targetCustomId);
     serviceDefById.set(targetCustomId, validated.service);
-    customServiceIdMap.set(cs.id, targetCustomId);
     stmts.push(
       c.env.DB.prepare(
-        `INSERT INTO custom_services (id, owner_admin_id, config_json, created_at)
-         VALUES (?, ?, ?, ?)
-         ON CONFLICT(id) DO UPDATE SET config_json = excluded.config_json
-         WHERE custom_services.owner_admin_id = excluded.owner_admin_id`,
+        "INSERT INTO custom_services (id, owner_admin_id, config_json, created_at) VALUES (?, ?, ?, ?)",
       ).bind(targetCustomId, admin.adminId, JSON.stringify(validated.service), cs.created_at ?? nowSec),
     );
+  }
+
+  const urls = [...newDestinations].sort();
+  const confirmed = body.confirm_service_urls;
+  if (urls.length && (!Array.isArray(confirmed) || confirmed.length !== urls.length ||
+      urls.some((url, i) => confirmed[i] !== url))) {
+    return c.json({
+      error: "Review the new service destinations and enter a fresh authenticator code to restore.",
+      code: "review_service_urls",
+      service_urls: urls,
+    }, 409);
   }
 
   const builtinServiceIds = new Set<string>(CATALOGUE.map((s) => s.id));

@@ -250,9 +250,9 @@ deviceRoutes.post("/poll", async (c) => {
       `INSERT INTO devices (
          id, owner_admin_id, name, os, token_hash, scopes_json, ip_created, last_ip, last_seen_at,
          expires_at, max_calls, calls_used, policy_preset, allowed_services_json, daily_call_limit,
-         daily_calls_used, daily_calls_day, storage_backend, cli_version, created_at
+         daily_calls_used, daily_calls_day, daily_spend_limit_micro_usd, github_repo_only, storage_backend, cli_version, created_at
        )
-       SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, 0, NULL, ?, ?, ?
+       SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, 0, NULL, daily_spend_limit_micro_usd, github_repo_only, ?, ?, ?
        FROM device_requests
        WHERE id = ? AND status = 'consumed' AND device_id = ?`,
     ).bind(

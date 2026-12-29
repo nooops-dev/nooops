@@ -116,18 +116,30 @@ nooops connect
 
 Approve the pairing request in the dashboard (desktop or mobile browser) at `https://app.nooops.dev/approve`, choosing exact repo/org scopes, policy preset (`Developer` by default), and expiry. Held risky API requests can later be approved in **Access → Approvals** or via WebAuthn passkey on an enrolled phone at `/phone` and `/approve/<id>`.
 
+During device approval you can set a daily spend cap for metered proxy requests. Zero blocks those requests. The cap uses estimated reservations and usage reconciliation, so also set limits at the provider. Direct Linux execution does not use hosted budgets.
+
+For GitHub projects with matching owner and repository names, enable **Limit GitHub API paths to the selected repository**. This restricts api.github.com requests to `/repos/{owner}/{repo}` and its subpaths for the selected scope. GraphQL and account routes will fail. Use a fine-grained token restricted to the intended repository and operations. A path filter cannot constrain every effect of a request body.
+
+For custom services, verify the entire HTTPS URL including its path. The destination receives the real credential. Creating a service or changing its URL requires `confirm_base_url` matching the normalized URL. Changing a URL or authentication settings also requires a fresh authenticator code.
+
+Restoring a backup never replaces a live service definition. Resolve conflicting URLs or authentication settings in **Your services** first. For new destinations, the dashboard asks you to review each URL and enter a fresh code before any changes are written. API clients should handle HTTP 409 `review_service_urls` by presenting the returned `service_urls` for review and submitting the approved list as `confirm_service_urls` in the same order.
+
 ### 3. Wire up your AI agent or SDK
 
 ```bash
 # Preview agent config changes (claude-code, cursor, codex, opencode, or all)
 nooops setup --agent claude-code --dry-run
 
-# Or run any SDK with zero code changes
-eval "$(nooops env)"
+# In a trusted Bash shell with a nooopsd session
+exports="$(nooops env)" && eval "$exports" && unset exports
 
 # Or call an upstream API directly through the proxy
 nooops call openai /v1/models
 ```
+
+**Version note.** The signed v0.1.18 CLI can export the full device token by default. Check that your installed CLI lists `--allow-device-token` in its help before relying on this protection.
+
+In builds with this protection, without a daemon-backed session, `nooops env` fails without printing any exports. Only in a trusted shell, use `nooops env --allow-device-token` to opt in for one invocation. Child processes can use the token across **all** device grants, even with `--scope`. Check the command exit status before starting a client. On PowerShell, capture the output with `$exports = nooops env --allow-device-token --shell powershell | Out-String` and apply it only on success with `if ($LASTEXITCODE -eq 0) { Invoke-Expression $exports }`. Revoke the device if a copy escapes.
 
 ---
 
@@ -140,7 +152,7 @@ nooops call openai /v1/models
 | `nooops connect [--openface-key ID]` | Pin the server URL and pair this device (stores token in `nooopsd`, OS Keychain / Windows DPAPI, or passphrase-encrypted `token.enc`; pass `--keychain-only` to disallow file fallback, or `--openface-key ID` to restrict pairing to one OpenFace witness key). |
 | `nooops sign openface <id>` | Read a witness request from stdin and verify both signatures before returning it. Enable **OpenFace compatibility** at creation on a dedicated key. |
 | `nooops status` | Inspect active storage backend, server origin, and protection mode. |
-| `nooops env` | Export base URLs and device tokens so standard SDKs route through NoOops. |
+| `nooops env` | Export SDK base URLs and a short-lived, single-scope local token with nooopsd. Other sessions require explicit consent on every invocation. |
 | `nooops mcp` | Start the local stdio MCP server for AI coding agents. |
 | `nooops init` | Scan `.env` / `secrets.md` and install a `.git/hooks/pre-commit` key guard. |
 | `nooops migrate` | Upgrade legacy installs into `nooopsd` or encrypted storage without re-pairing. |

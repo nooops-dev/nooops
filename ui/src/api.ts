@@ -1,7 +1,8 @@
 let csrfToken = "";
 
 export class ApiError extends Error {
-  constructor(message: string, public readonly status: number, public readonly pending = false) {
+  constructor(message: string, public readonly status: number, public readonly pending = false,
+    public readonly serviceUrls?: string[]) {
     super(message);
     this.name = "ApiError";
   }
@@ -27,7 +28,13 @@ async function send(path: string, init: RequestInit): Promise<Response> {
     credentials: "include",
   });
   if (!resp.ok) {
-    const data = (await resp.json().catch(() => ({}))) as { error?: string; pending?: boolean };
+    const data = (await resp.json().catch(() => ({}))) as {
+      error?: string; pending?: boolean; code?: string; service_urls?: unknown;
+    };
+    if (path === "/api/backup/restore" && resp.status === 409 && data.code === "review_service_urls" &&
+        Array.isArray(data.service_urls) && data.service_urls.every(url => typeof url === "string")) {
+      throw new ApiError(data.error || "Review service destinations", 409, false, data.service_urls);
+    }
     throw new ApiError(data.error || `Request failed (${resp.status})`, resp.status, data.pending === true);
   }
   return resp;

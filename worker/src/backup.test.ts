@@ -179,6 +179,19 @@ describe("backup export & restore end-to-end", () => {
     );
     expect(noTotpRes.status).toBe(400);
 
+    for (const confirm_service_urls of [undefined, ["https://api.example.com/other"]]) {
+      const review = await adminRoutes.request("/backup/restore", {
+        method: "POST", headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          passphrase: "apple-bridge-cloud-falcon-river-stone", totp_code: code, bundle, confirm_service_urls,
+        }),
+      }, env);
+      expect(review.status).toBe(409);
+      expect(await review.json()).toMatchObject({ code: "review_service_urls", service_urls: ["https://api.example.com"] });
+      expect(db.prepare("SELECT id FROM custom_services").all()).toHaveLength(0);
+      expect(db.prepare("SELECT id FROM secrets").all()).toHaveLength(0);
+    }
+
     // 5. Restore successfully with valid passphrase + TOTP
     const restoreRes = await adminRoutes.request(
       "/backup/restore",
@@ -188,6 +201,7 @@ describe("backup export & restore end-to-end", () => {
         body: JSON.stringify({
           passphrase: "apple-bridge-cloud-falcon-river-stone",
           totp_code: code,
+          confirm_service_urls: ["https://api.example.com"],
           bundle,
         }),
       },
@@ -461,7 +475,7 @@ describe("backup export & restore end-to-end", () => {
        VALUES ('sec-pay', 'org-1', 'repo-1', 'custom-payments', 'Pay', 0, ?, ?, 1, 12, 0, 'selected', '["repo-1"]', '[]', 1, 100)`,
     ).run(enc.ciphertextB64, enc.ivB64);
 
-    // 2. M14: Restoring a custom service with a DIFFERENT base_url origin while secrets use it returns 409 unless confirm_origin_changes === true
+    // 2. Restore cannot override live routing, even with the former blanket confirmation flag.
     const hijackPayload = {
       orgs: [{ id: "org-1", slug: "personal", display_name: "Personal", is_personal: 1, created_at: 100 }],
       repos: [{ id: "repo-1", org_id: "org-1", name: "app", created_at: 100 }],
@@ -495,7 +509,7 @@ describe("backup export & restore end-to-end", () => {
       env,
     );
     expect(originConflictRes.status).toBe(409);
-    expect(await originConflictRes.json()).toMatchObject({ code: "origin_change_confirmation_required" });
+    expect(await originConflictRes.json()).toMatchObject({ code: "service_routing_conflict" });
 
     const originConfirmedRes = await adminRoutes.request(
       "/backup/restore",
@@ -511,7 +525,19 @@ describe("backup export & restore end-to-end", () => {
       },
       env,
     );
-    expect(originConfirmedRes.status).toBe(200);
+    expect(originConfirmedRes.status).toBe(409);
+    const live = db.prepare("SELECT config_json FROM custom_services WHERE id = 'custom-payments'").get() as { config_json: string };
+    for (const change of [{ base_url: "https://pay.trusted.example/v2" }, { auth_header: "X-Key" }, {}]) {
+      hijackPayload.custom_services[0]!.config_json = JSON.stringify({ ...JSON.parse(live.config_json), ...change });
+      const bundle = await encryptBackup(strongPassphrase, JSON.stringify(hijackPayload), 100_000);
+      const result = await adminRoutes.request("/backup/restore", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ passphrase: strongPassphrase, totp_code: code, bundle }),
+      }, env);
+      expect(result.status).toBe(Object.keys(change).length ? 409 : 200);
+    }
+    expect(JSON.parse(live.config_json).base_url).toBe("https://pay.trusted.example/v1");
 
     // 3. M14: Secret with unmapped repo_id or env_id MUST fail closed (400), never widen to org-wide null
     const unmappedRepoBundle = await encryptBackup(

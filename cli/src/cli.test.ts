@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { webcrypto } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
@@ -8,6 +8,7 @@ import {
   buildCallUrl,
   buildEnvExports,
   cmdConnect,
+  cmdEnv,
   decryptBackupOffline,
   detectGitScope,
   formatHelpText,
@@ -276,6 +277,31 @@ describe("cli: runAgentSetup, terminal sanitization & keychain description (M25)
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
     }
+  });
+});
+
+describe("cli: env export consent", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it.each(["sh", "powershell"])("requires explicit opt-in for %s on every invocation", async (shell) => {
+    const token = "synthetic-test-device";
+    const run = (args: string[]) => cmdEnv(args, {
+      sessionFile: path.join(os.tmpdir(), "nooops-test-missing-session.json"),
+      env: { NOOOPS_DEVICE_TOKEN: token, NOOOPS_SCOPE: "acme/app", NOOOPS_URL: "https://vault.example.org" },
+    });
+    const stdout = vi.spyOn(process.stdout, "write").mockReturnValue(true);
+    const stderr = vi.spyOn(console, "error").mockImplementation(() => {});
+    const args = ["--shell", shell];
+    await expect(run(args)).rejects.toThrow("--allow-device-token");
+    await expect(run([...args, "--allow-device-token=false"])).rejects.toThrow("Usage");
+    expect(stdout).not.toHaveBeenCalled();
+    await run([...args, "--allow-device-token"]);
+    expect(stdout).toHaveBeenCalledWith(expect.stringContaining(token));
+    expect(JSON.stringify(stderr.mock.calls)).not.toContain(token);
+    await expect(run(args)).rejects.toThrow("--allow-device-token");
+    expect(stdout).toHaveBeenCalledTimes(1);
   });
 });
 
