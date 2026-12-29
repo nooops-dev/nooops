@@ -4384,7 +4384,7 @@ function verifyReleaseBundle(opts) {
 }
 
 // src/updater.ts
-var CLI_VERSION = "0.1.18";
+var CLI_VERSION = "0.1.19";
 var DEFAULT_RELEASE_ORIGIN = "https://nooops.dev";
 var DEFAULT_BACKGROUND_TIMEOUT_MS = 1500;
 var DEFAULT_EXPLICIT_TIMEOUT_MS = 1e4;
@@ -8629,8 +8629,9 @@ async function cmdMigrate(args) {
     for (const line of lines.slice(1)) console.log(theme.green(line));
   }
 }
-async function cmdEnv(args) {
-  const meta = await loadSessionMetadata();
+async function cmdEnv(args, opts) {
+  let allowDeviceToken = false;
+  const meta = await loadSessionMetadata(opts);
   const errTheme = createCliTheme(process.stderr);
   let scope = meta.activeScope;
   let shell = process.platform === "win32" ? "powershell" : "sh";
@@ -8642,16 +8643,22 @@ async function cmdEnv(args) {
         throw new Error('Invalid --shell value. Expected "sh" or "powershell".');
       }
       shell = val;
+    } else if (args[i] === "--allow-device-token") {
+      allowDeviceToken = true;
+    } else {
+      throw new Error("Usage: nooops env [--scope owner/repo] [--shell sh|powershell] [--allow-device-token]");
     }
   }
   if (!scope) {
     throw new Error("No active scope set. Run `nooops use <owner/repo>` or pass `--scope owner/repo`.");
   }
+  scope = scope.trim();
+  validateScope(scope);
   let output;
   if (meta.tokenStorage === "systemd-daemon") {
-    const socketPath = resolveDaemonSocketPath(process.env);
+    const socketPath = resolveDaemonSocketPath(opts?.env, opts?.daemonSocketPath);
     if (!socketPath) throw new Error("nooopsd socket path is disabled.");
-    const minted = await daemonRequest(socketPath, "mint_local_env", { scope });
+    const minted = await daemonRequest(socketPath, "mint_local_env", { scope }, void 0, buildDaemonRpcOpts(opts));
     output = buildEnvExports(minted.localBaseUrl, minted.scope, minted.localToken, shell);
     if (process.stderr.isTTY) {
       const note = wrapMessage(
@@ -8663,7 +8670,12 @@ async function cmdEnv(args) {
       for (const line of note.slice(1)) console.error(errTheme.muted(line));
     }
   } else {
-    const sess = await loadSession();
+    if (!allowDeviceToken) {
+      throw new Error(
+        "Device token export blocked. Programs in this shell could use every granted scope. Use nooops call, nooops mcp or a nooopsd session. To accept this risk in a trusted shell, run nooops env --allow-device-token."
+      );
+    }
+    const sess = await loadSession(opts);
     output = buildEnvExports(sess.url, scope, sess.deviceToken, shell);
     console.error(
       process.stderr.isTTY ? `${errTheme.warn} ${errTheme.amber("Exporting raw device token because nooopsd is not active. Install nooopsd for short-lived loopback tokens.")}` : "[nooops] Warning: Exporting raw device token because nooopsd is not active. Install nooopsd for short-lived loopback tokens."
@@ -8672,11 +8684,11 @@ async function cmdEnv(args) {
   process.stdout.write(`${output}
 `);
   if (process.stderr.isTTY) {
-    console.error(
-      errTheme.muted(
-        shell === "powershell" ? "\n# Apply in PowerShell: nooops env | Out-String | Invoke-Expression" : '\n# Apply in shell: eval "$(nooops env)"'
-      )
-    );
+    const flag = meta.tokenStorage === "systemd-daemon" ? "" : " --allow-device-token";
+    const command = `nooops env --scope ${scope} --shell ${shell}${flag}`;
+    console.error(errTheme.muted(shell === "powershell" ? `
+# Apply in PowerShell: $exports = ${command} | Out-String; if ($LASTEXITCODE -eq 0) { Invoke-Expression $exports }` : `
+# Apply in shell: exports="$(${command})" && eval "$exports" && unset exports`));
   }
 }
 function cmdInit(args) {
@@ -9244,7 +9256,8 @@ ${lines.join("\n")}` : lines.join("\n");
       theme.bold(theme.bright("Using Secrets")),
       cmdRow("nooops call <service> <METHOD> <path>", "Call an upstream API through NoOops"),
       cmdRow("nooops local env|call <scope> <service> ...", "Direct provider execution via nooopsd"),
-      cmdRow("nooops env [--scope ...] [--shell sh|ps]", "Print env exports containing proxy token")
+      cmdRow("nooops env [--scope ...] [--shell sh|powershell]", "Export a short-lived nooopsd token"),
+      cmdRow("nooops env --allow-device-token", "Allow full device token export outside nooopsd")
     ],
     agents: [
       theme.bold(theme.bright("Agents & Secrets")),
@@ -9813,6 +9826,7 @@ export {
   buildEnvExports,
   cmdConnect,
   cmdDisconnect,
+  cmdEnv,
   cmdInteractiveMenu,
   confirmRePairIfAlreadyConnected,
   decryptBackupOffline,

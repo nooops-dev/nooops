@@ -1,18 +1,18 @@
 {
   "signed": {
     "type": "targets",
-    "version": 19,
-    "expires": "2027-03-29T17:04:26.571Z",
+    "version": 20,
+    "expires": "2027-03-29T20:21:33.303Z",
     "targets": {
       "cli.mjs": {
-        "version": "0.1.18",
-        "sha256": "6b5108112c4e9dafc7802e5fadee3f57a514b07b35501a60fdff1efeb1ee17ea",
-        "size": 358233,
+        "version": "0.1.19",
+        "sha256": "6503bccb59823ef9abebd35524d607edf97acf1848d191f98029242f0fe6a54e",
+        "size": 359210,
         "path": "cli.mjs"
       },
       "nooopsd.mjs": {
-        "version": "0.1.18",
-        "sha256": "f02ec95640c9000f957bbb8b50df5ec6a9b5555a7847d97c56e06944a1e0746b",
+        "version": "0.1.19",
+        "sha256": "9d0d56418df0f5272bcf1b4cf7ba75c4c7864cd591569edf6ee46b2a53e20114",
         "size": 43656,
         "path": "nooopsd.mjs"
       }
@@ -21,11 +21,11 @@
   "signatures": [
     {
       "keyid": "d00326381980b990",
-      "sig": "IuRNfCWOEuuuZKvk23QRjdvnoNK0ZonuEEZkvnOp0RGvk4LiwEZqLMtTmNJAPkVEQdYcoef4oz7yqMe3MpHaDg=="
+      "sig": "EXw2TrASJXAkQXfT9fqL5VFatBNQGb1EzdRK4MsWiNqoRxAJeN0bXROyxLJfMbi5oAwvsCrjp4VkJHPArkrKCg=="
     },
     {
       "keyid": "18f2d2b3acccbbcb",
-      "sig": "eX4JphR6A3K1PPI2TPBVZyk32PwImcll8jTvhWhPU4rVgsSleLsqTsP4t9Q4+PcLjeh/B+g8A1/LHkYETypLBw=="
+      "sig": "6CQ4aWIimickuVjKeG6Z9XZT49kgJGn0l43i5OBuBqNvo3m1ZXQZVLEzGf/xMz/TVO3oK6EHcFPq7+Dv2sr7Cg=="
     }
   ]
 }
