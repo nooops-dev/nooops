@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+# Enable once per clone:  git config core.hooksPath scripts/hooks
+set -euo pipefail
+root="$(git rev-parse --show-toplevel)"
+
+# Block commits made with a non-allowlisted author/committer email.
+allowlist="$root/.github/allowed-authors.txt"
+if [[ -f "$allowlist" ]]; then
+  for ident_var in GIT_AUTHOR_IDENT GIT_COMMITTER_IDENT; do
+    ident="$(git var "$ident_var")"
+    email="${ident#*<}"
+    email="${email%%>*}"
+    if ! grep -vE '^\s*(#|$)' "$allowlist" | grep -qxiF -- "$email"; then
+      echo "pre-commit: $ident_var email is not in .github/allowed-authors.txt" >&2
+      echo "  Run: git config user.name \"NoOops\" && git config user.email \"dev@nooops.dev\"" >&2
+      exit 1
+    fi
+  done
+fi
+
+node "$root/scripts/scan-keys.mjs" --staged
+"$root/scripts/check-identity.sh" --staged
+"$root/scripts/check-build-paths.sh"
+"$root/scripts/check-emdash.sh"

@@ -1,0 +1,8 @@
+# Commit author/committer emails allowed in this repository, one per line.
+# Never add a personal address.
+dev@nooops.dev
+noreply@github.com
+github-actions[bot]@users.noreply.github.com
+41898282+github-actions[bot]@users.noreply.github.com
+dependabot[bot]@users.noreply.github.com
+49699333+dependabot[bot]@users.noreply.github.com

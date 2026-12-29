@@ -1,0 +1,31 @@
+{
+  "signed": {
+    "type": "targets",
+    "version": 17,
+    "expires": "2027-03-28T22:26:47.930Z",
+    "targets": {
+      "cli.mjs": {
+        "version": "0.1.16",
+        "sha256": "81f221e3354064f70738ed0fd4bad07edb36e32641175c6d0bac7dfb8cc2e97d",
+        "size": 341351,
+        "path": "cli.mjs"
+      },
+      "nooopsd.mjs": {
+        "version": "0.1.16",
+        "sha256": "333baf1e89721e1f448b70f9c865ac5c984e9852c902b9f7bd9493cf32965f4a",
+        "size": 41462,
+        "path": "nooopsd.mjs"
+      }
+    }
+  },
+  "signatures": [
+    {
+      "keyid": "d00326381980b990",
+      "sig": "YNzUEuPEQNF1tuDHaPrK1K5AQdmRnLB9AfyiVFPL6/wnTMjldjhS4IT401eb3jd14WpGE67bKTMin8OlxjyEAQ=="
+    },
+    {
+      "keyid": "18f2d2b3acccbbcb",
+      "sig": "kyxs+nyztNIIFOHYkpNb4RnvO45QBgf65n61lpvWUVQ7JH+gXJYfY1FtR53jbCjc3CQf8JYYL8JFrp1jbV8SDA=="
+    }
+  ]
+}

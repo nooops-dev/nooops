@@ -1,0 +1,15 @@
+{
+  "signed": {
+    "type": "timestamp",
+    "version": 119,
+    "expires": "2027-01-05T04:18:59.070Z",
+    "targetsVersion": 17,
+    "targetsSha256": "ad1b37a3eeecaba905a03874a47c5f1d5a9fadfb54e24624fb0aae201c3e4552"
+  },
+  "signatures": [
+    {
+      "keyid": "929cfc99e8504559",
+      "sig": "B2+tQ9DlbleVmIzBmDp22vDiqby134g/fYmTF6tKFqDGJJLseN4o7EqLuf8n15OEu+CwCeN4liDaEwy3uumIDA=="
+    }
+  ]
+}
