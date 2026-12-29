@@ -30,3 +30,28 @@ git config core.hooksPath scripts/hooks
 ```
 
 It enforces `.github/allowed-authors.txt`, the staged secret scan, the local identity check, the build-path check, and the em-dash check before every commit.
+
+## Signed CLI release PRs
+
+Dispatching the release workflow **publishes a GitHub Release**. Never use it for a test.
+The default `prepare_pr` input replaces `open_pr`. It stages a new signed branch.
+Update any saved dispatch commands to use the new input.
+
+After signing, run the command in the workflow summary from the trusted maintainer checkout
+on the devbox. Replace VERSION and RUN_ID with the release version and workflow run number
+from the URL (the digits after `/runs/`).
+
+```sh
+node scripts/release-pr.mjs --check VERSION RUN_ID
+node scripts/release-pr.mjs --open VERSION RUN_ID
+```
+
+The optional check only reads release and PR state. Open can start during signing and
+waits up to an hour. Retry with the same ID after a timeout. An existing open PR is reused.
+If staging failed after publication, inspect the branch and release before retrying.
+Keep the App key on the devbox. The helper uses the sibling `../bot/bot.mjs` to open
+the PR as the GitHub App so CI can start automatically. A PR opened with the workflow
+token requires separate approval for CI. Review the diff and wait for both test and
+hygiene to pass before manually merging. Signing approval stays in place.
+
+Run `node --test scripts/release-pr.test.mjs` for offline tests with a simulated API.

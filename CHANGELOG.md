@@ -4,6 +4,11 @@ All notable changes to NoOops Community Edition are documented in this file.
 
 ## [Unreleased]
 
+## [0.1.18] - 2026-12-29
+
+- The CLI verifies both OpenFace witness signatures before returning them. Use a dedicated signing key with v1 and v2 compatibility enabled.
+- Signing through the local daemon now allows time for phone approval.
+
 ## [0.1.17] - 2026-12-29
 
 ### Security

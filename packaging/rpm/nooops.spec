@@ -1,5 +1,5 @@
 Name:           nooops
-Version:        0.1.17
+Version:        0.1.18
 Release:        1%{?dist}
 Summary:        Scoped API key broker CLI and privilege-separated daemon
 License:        MIT

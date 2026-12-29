@@ -17,7 +17,7 @@ import {
   type TimestampMetadata,
 } from "./tuf.js";
 
-export const CLI_VERSION = "0.1.17";
+export const CLI_VERSION = "0.1.18";
 export const DEFAULT_RELEASE_ORIGIN = "https://nooops.dev";
 export const DEFAULT_BACKGROUND_TIMEOUT_MS = 1500;
 export const DEFAULT_EXPLICIT_TIMEOUT_MS = 10000;

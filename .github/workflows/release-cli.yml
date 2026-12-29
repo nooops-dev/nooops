@@ -7,8 +7,8 @@ on:
         description: "Release semver version (e.g. 0.1.1)"
         required: true
         type: string
-      open_pr:
-        description: "Open a pull request with the signed release files"
+      prepare_pr:
+        description: "Stage signed files for the maintainer bot to open a PR"
         required: false
         default: true
         type: boolean
@@ -158,7 +158,6 @@ jobs:
     environment: cli-release-2
     permissions:
       contents: write
-      pull-requests: write
       id-token: write
       attestations: write
     steps:
@@ -341,10 +340,9 @@ jobs:
             --title "NoOops CLI ${TAG}" \
             --notes "Signed via split \`cli-release-1\` + \`cli-release-2\` GitHub Actions workflow using ephemeral TUF 2-of-3 keys and GitHub OIDC build provenance attestations. Includes SHA256SUMS and CycloneDX 1.5 SBOM (sbom.cdx.json)."
 
-      - name: Open Pull Request with signed release
-        if: inputs.open_pr
+      - name: Stage the signed branch for the maintainer bot
+        if: inputs.prepare_pr
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_VERSION: ${{ inputs.version }}
         run: |
@@ -352,17 +350,13 @@ jobs:
           BRANCH="release/cli-v${RELEASE_VERSION}"
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          git checkout -B "$BRANCH"
+          git checkout -b "$BRANCH"
           git add ui/public/cli.mjs ui/public/nooopsd.mjs ui/public/root.json ui/public/targets.json ui/public/timestamp.json ui/public/SHA256SUMS ui/public/sbom.cdx.json
           if git diff --cached --quiet; then
-            echo "No changes to release files."
+            echo "No changes to release files." >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
-          git commit -m "chore(release): signed cli.mjs and nooopsd.mjs v${RELEASE_VERSION}"
-          git -c http.https://github.com/.extraheader="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GITHUB_TOKEN" | base64 -w0)" push --force-with-lease origin "$BRANCH"
-          gh pr create \
-            --base main \
-            --head "$BRANCH" \
-            --title "Release signed cli.mjs & nooopsd.mjs v${RELEASE_VERSION}" \
-            --body "Signed via manual-approved \`cli-release\` GitHub Actions workflow using ephemeral TUF 2-of-3 keys." \
-            || echo "PR already exists for $BRANCH"
+          git commit -m "chore(release): signed cli.mjs and nooopsd.mjs v${RELEASE_VERSION}" -m "Release-Run: ${GITHUB_RUN_ID}"
+          git -c http.https://github.com/.extraheader="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GITHUB_TOKEN" | base64 -w0)" push --force-with-lease="refs/heads/$BRANCH:" origin "HEAD:refs/heads/$BRANCH"
+          # Opening the PR here with GITHUB_TOKEN would require another approval for CI.
+          echo "On the maintainer machine run \`node scripts/release-pr.mjs --open ${RELEASE_VERSION} ${GITHUB_RUN_ID}\`." >> "$GITHUB_STEP_SUMMARY"

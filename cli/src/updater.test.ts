@@ -1011,6 +1011,7 @@ describe("Phase 3 & 4: TUF 2-of-3 release signing, safe CLI auto-updater & prote
 
       // Valid promotion triggers restart exactly once.
       const promoted = await runPromotion({
+        daemonSocketPath: path.join(dir, "test-nooopsd.sock"),
         stagingDir,
         launcherStateDir,
         pinnedTrustPath,

@@ -60,6 +60,7 @@ afterEach(async () => {
 describe.skipIf(process.platform === "win32")("daemon client timeouts & H3 socket/identity verification", () => {
   it("lets a proxied call wait longer than the server can hold a request for approval", () => {
     expect(CALL_TIMEOUT_MS).toBeGreaterThan(55_000);
+    expect(daemonTimeoutMessage("sign_openface")).toBe(daemonTimeoutMessage("call"));
   });
 
   it("returns the daemon's answer when a held call takes longer than the quick-operation limit", async () => {
