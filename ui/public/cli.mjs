@@ -1537,6 +1537,9 @@ var BLOCKED_SSH_USERS = /* @__PURE__ */ new Set([
   "administrator",
   "system",
   "guest",
+  "__proto__",
+  "constructor",
+  "prototype",
   "con",
   "prn",
   "aux",
@@ -1636,11 +1639,12 @@ async function sshPublicKeyFingerprint(keyBase64) {
   }
   return `SHA256:${btoa(out).replace(/=+$/, "")}`;
 }
+var STRICT_URL_HOST_RE = /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*|\[[0-9a-f:]+\])$/i;
 function normalizeSshAppOrigin(origin) {
   if (typeof origin === "string" && origin.trim()) {
     try {
       const parsed = new URL(origin.trim());
-      if (parsed.protocol === "https:" || parsed.protocol === "http:") {
+      if ((parsed.protocol === "https:" || parsed.protocol === "http:") && parsed.hostname && STRICT_URL_HOST_RE.test(parsed.hostname)) {
         return parsed.origin;
       }
     } catch {
@@ -1650,12 +1654,14 @@ function normalizeSshAppOrigin(origin) {
 }
 function sshHostInstallScript(origin) {
   const safeOrigin = normalizeSshAppOrigin(origin);
+  const shOrigin = safeOrigin.replace(/'/g, "'\\''");
   return `#!/usr/bin/env bash
 set -euo pipefail
 export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:\${PATH:-}"
+DEFAULT_NOOOPS_ORIGIN='${shOrigin}'
 
 if [[ "$(id -u)" -ne 0 ]]; then
-  echo "Error: run this installer with sudo (e.g. curl -fsSL '${safeOrigin}/ssh-host.sh' | sudo NOOOPS_HOST_TOKEN=... bash)" >&2
+  echo "Error: run this installer with sudo (e.g. curl -fsSL '\${DEFAULT_NOOOPS_ORIGIN}/ssh-host.sh' | sudo NOOOPS_HOST_TOKEN=... bash)" >&2
   exit 1
 fi
 
@@ -1683,7 +1689,7 @@ if ! command -v sshd >/dev/null 2>&1; then
   exit 1
 fi
 
-NOOOPS_URL="\${NOOOPS_URL:-${safeOrigin}}"
+NOOOPS_URL="\${NOOOPS_URL:-$DEFAULT_NOOOPS_ORIGIN}"
 NOOOPS_URL="\${NOOOPS_URL%/}"
 URL_RE='^https?://[][A-Za-z0-9._:-]+$'
 TOKEN_RE='^nooops_host_[A-Za-z0-9_-]{16,128}$'
@@ -1926,10 +1932,20 @@ TMP_JSON="$(mktemp "\${RUN_DIR}/nooops-ssh-sync.XXXXXX.json")"
 umask "$OLD_UMASK"
 trap 'rm -f "$TMP_JSON"' EXIT
 
-if ! printf 'header = "Authorization: Bearer %s"
-' "\${NOOOPS_HOST_TOKEN}" | curl -fsS --max-redirs 0 --max-time 8 --config - "\${NOOOPS_URL}/api/ssh/host/authorized-keys" -o "$TMP_JSON"; then
+HTTP_CODE="$(printf 'header = "Authorization: Bearer %s"
+' "\${NOOOPS_HOST_TOKEN}" | curl -sS --max-redirs 0 --max-time 8 --config - -w '%{http_code}' "\${NOOOPS_URL}/api/ssh/host/authorized-keys" -o "$TMP_JSON" || echo "000")"
+if [[ "$HTTP_CODE" == "401" || "$HTTP_CODE" == "403" ]]; then
+  # Host deleted or host token revoked: fail closed and clear NoOops-managed keys.
+  rm -f /etc/ssh/nooops_keys/* 2>/dev/null || true
   if [[ "$INITIAL_SYNC" == "1" ]]; then
-    echo "Error: Initial SSH key sync request failed." >&2
+    echo "Error: Host token rejected (HTTP $HTTP_CODE)." >&2
+    exit 1
+  fi
+  exit 0
+fi
+if [[ ! "$HTTP_CODE" =~ ^2[0-9][0-9]$ ]]; then
+  if [[ "$INITIAL_SYNC" == "1" ]]; then
+    echo "Error: Initial SSH key sync request failed (HTTP $HTTP_CODE)." >&2
     exit 1
   fi
   exit 0
@@ -1953,14 +1969,40 @@ except Exception as exc:
     sys.exit(0)
 
 keys_dir = "/etc/ssh/nooops_keys"
+emerg_dir = "/etc/ssh/nooops_emergency_keys"
 users = data["users"]
+is_locked = bool(data.get("locked", False))
 valid_user = re.compile(r"^[A-Za-z_][A-Za-z0-9._-]{0,31}$")
-blocked_users = {"root", "administrator", "system", "guest"}
+blocked_users = {"root", "administrator", "system", "guest", "__proto__", "constructor", "prototype"}
 valid_key = re.compile(
-    r"^(ssh-ed25519|ecdsa-sha2-nistp(256|384|521)|ssh-rsa|sk-ssh-ed25519@openssh\\.com|sk-ecdsa-sha2-nistp256@openssh\\.com) [A-Za-z0-9+/]+={0,2}( [\\x21-\\x7e]{1,128})?$"
+    r"^(?:expiry-time=\\x22[0-9]{14}Z?\\x22 )?(ssh-ed25519|ecdsa-sha2-nistp(256|384|521)|ssh-rsa|sk-ssh-ed25519@openssh\\.com|sk-ecdsa-sha2-nistp256@openssh\\.com) [A-Za-z0-9+/]+={0,2}( [\\x21-\\x7e]{1,128})?$"
 )
 seen_users = set()
 kicked = []
+
+if os.path.isdir(emerg_dir):
+    if is_locked:
+        for entry in os.listdir(emerg_dir):
+            if entry.startswith(".") or ".." in entry or entry.lower() in blocked_users or not valid_user.match(entry):
+                continue
+            src = os.path.join(emerg_dir, entry)
+            dst = os.path.join(emerg_dir, f".locked.{entry}")
+            if os.path.isfile(src) and not os.path.islink(src):
+                os.replace(src, dst)
+                os.chmod(dst, 0o600)
+                kicked.append(entry)
+    else:
+        for entry in os.listdir(emerg_dir):
+            if not entry.startswith(".locked."):
+                continue
+            user_name = entry[len(".locked."):]
+            if ".." in user_name or user_name.lower() in blocked_users or not valid_user.match(user_name):
+                continue
+            src = os.path.join(emerg_dir, entry)
+            dst = os.path.join(emerg_dir, user_name)
+            if os.path.isfile(src) and not os.path.islink(src) and not os.path.exists(dst):
+                os.replace(src, dst)
+                os.chmod(dst, 0o644)
 
 for user, keys in users.items():
     if not isinstance(user, str) or ".." in user or user.lower() in blocked_users or not valid_user.match(user):
@@ -2032,11 +2074,42 @@ try {
   process.exit(0);
 }
 const dir = "/etc/ssh/nooops_keys";
+const emergDir = "/etc/ssh/nooops_emergency_keys";
+const isLocked = Boolean(data.locked);
 const validUser = /^[A-Za-z_][A-Za-z0-9._-]{0,31}$/;
-const blockedUsers = new Set(["root", "administrator", "system", "guest"]);
-const validKey = /^(ssh-ed25519|ecdsa-sha2-nistp(256|384|521)|ssh-rsa|sk-ssh-ed25519@openssh\\.com|sk-ecdsa-sha2-nistp256@openssh\\.com) [A-Za-z0-9+/]+={0,2}( [\\x21-\\x7e]{1,128})?$/;
+const blockedUsers = new Set(["root", "administrator", "system", "guest", "__proto__", "constructor", "prototype"]);
+const validKey = /^(?:expiry-time="[0-9]{14}Z?" )?(ssh-ed25519|ecdsa-sha2-nistp(256|384|521)|ssh-rsa|sk-ssh-ed25519@openssh\\.com|sk-ecdsa-sha2-nistp256@openssh\\.com) [A-Za-z0-9+/]+={0,2}( [\\x21-\\x7e]{1,128})?$/;
 const seenUsers = new Set();
 const kicked = [];
+if (fs.existsSync(emergDir)) {
+  for (const entry of fs.readdirSync(emergDir)) {
+    if (isLocked) {
+      if (entry.startsWith(".") || entry.includes("..") || blockedUsers.has(entry.toLowerCase()) || !validUser.test(entry)) continue;
+      const src = path.join(emergDir, entry);
+      const dst = path.join(emergDir, ".locked." + entry);
+      try {
+        const st = fs.lstatSync(src);
+        if (st.isFile()) {
+          fs.renameSync(src, dst);
+          fs.chmodSync(dst, 0o600);
+          kicked.push(entry);
+        }
+      } catch {}
+    } else if (entry.startsWith(".locked.")) {
+      const userName = entry.slice(".locked.".length);
+      if (userName.includes("..") || blockedUsers.has(userName.toLowerCase()) || !validUser.test(userName)) continue;
+      const src = path.join(emergDir, entry);
+      const dst = path.join(emergDir, userName);
+      try {
+        const st = fs.lstatSync(src);
+        if (st.isFile() && !fs.existsSync(dst)) {
+          fs.renameSync(src, dst);
+          fs.chmodSync(dst, 0o644);
+        }
+      } catch {}
+    }
+  }
+}
 for (const [user, keys] of Object.entries(data.users)) {
   if (typeof user !== "string" || user.includes("..") || blockedUsers.has(user.toLowerCase()) || !validUser.test(user) || !Array.isArray(keys)) {
     continue;
@@ -2112,9 +2185,42 @@ if [[ "\${NOOOPS_SSH_STRICT}" == "1" ]]; then
   done
   if (( TOTAL_ACTIVE_KEYS == 0 )) && [[ -n "\${DETECTED_USER:-}" && "\${DETECTED_USER,,}" != "root" && "$DETECTED_USER" =~ ^[A-Za-z_][A-Za-z0-9._-]{0,31}$ && "$DETECTED_USER" != *".."* ]]; then
     USER_HOME="$(awk -F: -v u="$DETECTED_USER" '$1==u {print $6; exit}' /etc/passwd || true)"
-    if [[ -n "$USER_HOME" && -f "\${USER_HOME}/.ssh/authorized_keys" && ! -L "\${USER_HOME}/.ssh/authorized_keys" && -s "\${USER_HOME}/.ssh/authorized_keys" ]]; then
-      install -m 0644 -o root -g root "\${USER_HOME}/.ssh/authorized_keys" "/etc/ssh/nooops_emergency_keys/\${DETECTED_USER}"
-      echo "Notice: Strict Mode enabled with 0 active NoOops keys; seeded \${USER_HOME}/.ssh/authorized_keys into /etc/ssh/nooops_emergency_keys/\${DETECTED_USER} (0644) to prevent lockout."
+    if [[ -n "$USER_HOME" && ! -L "$USER_HOME" && -d "$USER_HOME/.ssh" && ! -L "$USER_HOME/.ssh" && -f "$USER_HOME/.ssh/authorized_keys" && ! -L "$USER_HOME/.ssh/authorized_keys" && -s "$USER_HOME/.ssh/authorized_keys" ]]; then
+      SEED_OUT="/etc/ssh/nooops_emergency_keys/\${DETECTED_USER}"
+      SEED_COUNT=0
+      if command -v python3 >/dev/null 2>&1; then
+        SEED_COUNT="$(python3 -c '
+import os, re, sys
+home, dst = sys.argv[1], sys.argv[2]
+valid = re.compile(r"^(ssh-ed25519|ecdsa-sha2-nistp(256|384|521)|ssh-rsa|sk-ssh-ed25519@openssh\\.com|sk-ecdsa-sha2-nistp256@openssh\\.com) [A-Za-z0-9+/]+={0,2}( [\\x21-\\x7e]{1,128})?$")
+flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+fd_home = fd_ssh = fd_ak = None
+try:
+    fd_home = os.open(home, flags)
+    fd_ssh = os.open(".ssh", flags, dir_fd=fd_home)
+    fd_ak = os.open("authorized_keys", os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0), dir_fd=fd_ssh)
+    with os.fdopen(fd_ak, "r", encoding="utf-8", errors="ignore") as fh:
+        fd_ak = None
+        lines = [l.strip() for l in fh.read(65536).splitlines() if valid.match(l.strip())]
+    if lines:
+        tmp = dst + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as out:
+            out.write("\\n".join(lines) + "\\n")
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, dst)
+    print(len(lines))
+except Exception:
+    print(0)
+finally:
+    for fd in (fd_ak, fd_ssh, fd_home):
+        if fd is not None:
+            try: os.close(fd)
+            except OSError: pass
+' "$USER_HOME" "$SEED_OUT")"
+      fi
+      if (( \${SEED_COUNT:-0} > 0 )); then
+        echo "Notice: Strict Mode enabled with 0 active NoOops keys; seeded \${SEED_COUNT} validated key(s) from \${USER_HOME}/.ssh/authorized_keys into \${SEED_OUT} (quarantined automatically during Host Lockdown)."
+      fi
     fi
   fi
 fi
@@ -2153,6 +2259,30 @@ if ! sshd -t; then
     rm -f "$DROPIN_CONF"
   fi
   exit 1
+fi
+# Verify OpenSSH effective configuration actually includes /etc/ssh/nooops_keys/%u (e.g. Arch Linux lacks default Include).
+if ! sshd -T 2>/dev/null | grep -qi '^authorizedkeysfile .*/etc/ssh/nooops_keys/%u'; then
+  MAIN_SSHD_CONF="/etc/ssh/sshd_config"
+  if [[ -f "$MAIN_SSHD_CONF" ]]; then
+    SSHD_BACKUP="$(mktemp /tmp/nooops-main-sshd.XXXXXX)"
+    cp -p "$MAIN_SSHD_CONF" "$SSHD_BACKUP"
+    {
+      echo "Include /etc/ssh/sshd_config.d/*.conf"
+      cat "$SSHD_BACKUP"
+    } > "$MAIN_SSHD_CONF"
+    chmod 0644 "$MAIN_SSHD_CONF"
+    if ! sshd -t || ! sshd -T 2>/dev/null | grep -qi '^authorizedkeysfile .*/etc/ssh/nooops_keys/%u'; then
+      echo "Error: Could not activate /etc/ssh/sshd_config.d/05-nooops-keys.conf in effective sshd config; rolling back." >&2
+      mv -f "$SSHD_BACKUP" "$MAIN_SSHD_CONF"
+      if [[ -n "$BACKUP_CONF" && -f "$BACKUP_CONF" ]]; then
+        mv -f "$BACKUP_CONF" "$DROPIN_CONF"
+      else
+        rm -f "$DROPIN_CONF"
+      fi
+      exit 1
+    fi
+    rm -f "$SSHD_BACKUP"
+  fi
 fi
 [[ -n "$BACKUP_CONF" ]] && rm -f "$BACKUP_CONF"
 
@@ -2221,7 +2351,7 @@ function Strip-ControlChars([string]$Value) {
   return ($Value -replace '[\\x00-\\x1F\\x7F-\\x9F]', '')
 }
 
-$NooopsUrl = if ($env:NOOOPS_URL) { $env:NOOOPS_URL.Trim().TrimEnd('/') } else { '${safeOrigin}' }
+$NooopsUrl = if ($env:NOOOPS_URL) { $env:NOOOPS_URL.Trim().TrimEnd('/') } else { '${safeOrigin.replace(/'/g, "''")}' }
 if ($NooopsUrl -notmatch '^https?://[A-Za-z0-9._:\\[\\]-]+$') {
   Write-Error "Invalid NOOOPS_URL (must be an http(s):// origin without path, quotes, or whitespace)."
   exit 1
@@ -2393,6 +2523,13 @@ try {
     throw "Malformed authorized-keys response"
   }
 } catch {
+  $statusCode = $null
+  if ($_.Exception.Response -and $_.Exception.Response.StatusCode) {
+    $statusCode = [int]$_.Exception.Response.StatusCode
+  }
+  if ($statusCode -eq 401 -or $statusCode -eq 403) {
+    Get-ChildItem -LiteralPath "$env:ProgramData\\ssh\\nooops_keys" -File -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
+  }
   if ($Initial) {
     Write-Error $_
     exit 1
@@ -2402,16 +2539,35 @@ try {
 
 $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
 $keysDir = "$env:ProgramData\\ssh\\nooops_keys"
+$emergDir = "$env:ProgramData\\ssh\\nooops_emergency_keys"
 $keysRoot = [System.IO.Path]::GetFullPath($keysDir).TrimEnd('\\') + '\\'
 $blockedUsers = @(
-  'root','administrator','system','guest',
+  'root','administrator','system','guest','__proto__','constructor','prototype',
   'con','prn','aux','nul',
   'com1','com2','com3','com4','com5','com6','com7','com8','com9',
   'lpt1','lpt2','lpt3','lpt4','lpt5','lpt6','lpt7','lpt8','lpt9'
 )
-$keyRegex = '^(ssh-ed25519|ecdsa-sha2-nistp(256|384|521)|ssh-rsa|sk-ssh-ed25519@openssh\\.com|sk-ecdsa-sha2-nistp256@openssh\\.com) [A-Za-z0-9+/]+={0,2}( [\\x21-\\x7E]{1,128})?$'
+$keyRegex = '^(?:expiry-time="[0-9]{14}Z?" )?(ssh-ed25519|ecdsa-sha2-nistp(256|384|521)|ssh-rsa|sk-ssh-ed25519@openssh\\.com|sk-ecdsa-sha2-nistp256@openssh\\.com) [A-Za-z0-9+/]+={0,2}( [\\x21-\\x7E]{1,128})?$'
 $seenUsers = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
 $kickedUsers = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+
+if (Test-Path -LiteralPath $emergDir) {
+  if ($resp.locked -eq $true) {
+    Get-ChildItem -LiteralPath $emergDir -File -ErrorAction SilentlyContinue | Where-Object { -not $_.Name.StartsWith('.') } | ForEach-Object {
+      $dst = Join-Path $emergDir ('.locked.' + $_.Name)
+      Move-Item -LiteralPath $_.FullName -Destination $dst -Force -ErrorAction SilentlyContinue
+      [void]$kickedUsers.Add($_.Name)
+    }
+  } else {
+    Get-ChildItem -LiteralPath $emergDir -File -Force -ErrorAction SilentlyContinue | Where-Object { $_.Name.StartsWith('.locked.') } | ForEach-Object {
+      $orig = $_.Name.Substring('.locked.'.Length)
+      $dst = Join-Path $emergDir $orig
+      if (-not (Test-Path -LiteralPath $dst)) {
+        Move-Item -LiteralPath $_.FullName -Destination $dst -Force -ErrorAction SilentlyContinue
+      }
+    }
+  }
+}
 
 foreach ($prop in $resp.users.PSObject.Properties) {
   $u = [string]$prop.Name
@@ -2486,9 +2642,14 @@ if ($kickedUsers.Count -gt 0 -and $cfg.kick_on_revoke -eq $true) {
   $svc = Get-CimInstance Win32_Service -Filter "Name='sshd'" -ErrorAction SilentlyContinue
   if ($svc -and $svc.ProcessId -gt 0) {
     $listenerPid = [int]$svc.ProcessId
-    Get-Process -Name 'sshd', 'sshd-session' -ErrorAction SilentlyContinue |
-      Where-Object { $_.Id -ne $listenerPid } |
-      Stop-Process -Force -ErrorAction SilentlyContinue
+    Get-CimInstance Win32_Process -Filter "Name='sshd.exe' OR Name='sshd-session.exe'" -ErrorAction SilentlyContinue |
+      Where-Object { [int]$_.ProcessId -ne $listenerPid } |
+      ForEach-Object {
+        $ownerInfo = Invoke-CimMethod -InputObject $_ -MethodName GetOwner -ErrorAction SilentlyContinue
+        if ($ownerInfo -and $ownerInfo.User -and $kickedUsers.Contains([string]$ownerInfo.User)) {
+          Stop-Process -Id ([int]$_.ProcessId) -Force -ErrorAction SilentlyContinue
+        }
+      }
   }
 }
 '@
@@ -2621,6 +2782,7 @@ var DEFAULT_SCRYPT_PARAMS = {
   r: 8,
   p: 1
 };
+var STRICT_URL_HOST_RE2 = /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*|\[[0-9a-f:]+\])$/i;
 function normalizeTrustedServerUrl(raw) {
   const trimmed = raw.trim();
   if (!trimmed) {
@@ -2639,6 +2801,9 @@ function normalizeTrustedServerUrl(raw) {
     throw new Error("Server URL must not contain query parameters or fragments.");
   }
   const host = parsed.hostname.toLowerCase();
+  if (!STRICT_URL_HOST_RE2.test(host)) {
+    throw new Error(`Invalid server URL hostname: "${raw}"`);
+  }
   const isLoopback = host === "localhost" || host === "127.0.0.1" || host === "::1" || host === "[::1]";
   if (parsed.protocol !== "https:" && !(parsed.protocol === "http:" && isLoopback)) {
     throw new Error(`Insecure server URL "${raw}". HTTPS is required (except for localhost).`);
@@ -2710,13 +2875,9 @@ function linuxSecretToolBin() {
   return fs.existsSync("/usr/bin/secret-tool") ? "/usr/bin/secret-tool" : "/bin/secret-tool";
 }
 function windowsPowershellBin() {
-  return path.join(
-    process.env.SystemRoot || "C:\\Windows",
-    "System32",
-    "WindowsPowerShell",
-    "v1.0",
-    "powershell.exe"
-  );
+  const rawRoot = process.env.SystemRoot ?? "";
+  const safeRoot = /^[A-Za-z]:\\Windows$/i.test(rawRoot) ? rawRoot : "C:\\Windows";
+  return path.join(safeRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
 }
 var osKeychainAdapter = {
   storeRaw(value, sessionDir) {
@@ -3264,7 +3425,9 @@ async function daemonRequest(socketPath, op, params = {}, timeoutMs = SLOW_CALL_
     const defaults = defaultDaemonPaths({ env });
     const defaultSocket = opts?.expectedDefaultSocket ?? defaults.socketPath;
     const isDefaultSocket = path2.resolve(socketPath) === path2.resolve(defaultSocket);
-    const allowUnsafe = Boolean(opts?.allowCustomSocket || env.NOOOPS_ALLOW_UNSAFE_SOCKET === "1");
+    const allowUnsafe = Boolean(
+      opts?.allowCustomSocket || env.NOOOPS_ALLOW_UNSAFE_SOCKET === "1" && (env.VITEST || env.NOOOPS_TEST_MODE === "1")
+    );
     if (!isDefaultSocket && !allowUnsafe) {
       throw new Error(
         `Refusing to send permanent device credentials to custom daemon socket "${socketPath}". Use ${defaults.socketPath} (or set NOOOPS_ALLOW_UNSAFE_SOCKET=1 in isolated tests).`
@@ -4076,7 +4239,6 @@ function verifyRootRotation(trustedRoot, rootChain, now = /* @__PURE__ */ new Da
         `Root version gap rejected: expected v${current.signed.version + 1}, got v${next.signed.version}.`
       );
     }
-    assertNotExpired(next.signed.expires, now, `root v${next.signed.version}`);
     verifyThresholdSignatures(
       next,
       current.signed.keys,
@@ -4195,7 +4357,7 @@ function verifyReleaseBundle(opts) {
 }
 
 // src/updater.ts
-var CLI_VERSION = "0.1.16";
+var CLI_VERSION = "0.1.17";
 var DEFAULT_RELEASE_ORIGIN = "https://nooops.dev";
 var DEFAULT_BACKGROUND_TIMEOUT_MS = 1500;
 var DEFAULT_EXPLICIT_TIMEOUT_MS = 1e4;
@@ -4276,30 +4438,61 @@ function ensurePrivateConfigDir(dir) {
     }
   }
 }
+function trustedRootChainPath(trustPath) {
+  return path4.join(path4.dirname(trustPath), "trusted-root-chain.json");
+}
+function persistTrustedRootChainAtomic(trustPath, chain) {
+  const dir = path4.dirname(trustPath);
+  ensurePrivateConfigDir(dir);
+  const target = trustedRootChainPath(trustPath);
+  const tmpPath = path4.join(dir, `.trusted-root-chain-${process.pid}-${crypto5.randomUUID()}.tmp`);
+  try {
+    fs4.writeFileSync(tmpPath, `${JSON.stringify(chain, null, 2)}
+`, { mode: 384 });
+    fs4.chmodSync(tmpPath, 384);
+    fs4.renameSync(tmpPath, target);
+  } finally {
+    if (fs4.existsSync(tmpPath)) {
+      fs4.rmSync(tmpPath, { force: true });
+    }
+  }
+}
 function loadTrustedRoot(trustPath, initialRoot) {
   if (fs4.existsSync(trustPath)) {
-    try {
-      const diskRoot = JSON.parse(fs4.readFileSync(trustPath, "utf8"));
-      if (!initialRoot) {
-        return diskRoot;
-      }
-      const diskVersion = diskRoot?.signed?.version;
-      const initialVersion = initialRoot.signed.version;
-      if (Number.isInteger(diskVersion) && diskVersion >= initialVersion) {
-        if (diskVersion > initialVersion) {
-          return diskRoot;
-        }
-        if (canonicalJson(diskRoot.signed) === canonicalJson(initialRoot.signed)) {
-          return diskRoot;
-        }
-      }
-      return initialRoot;
-    } catch (err) {
-      if (initialRoot) {
-        return initialRoot;
-      }
-      throw err;
+    const diskRoot = JSON.parse(fs4.readFileSync(trustPath, "utf8"));
+    if (!initialRoot) {
+      return diskRoot;
     }
+    const diskVersion = diskRoot?.signed?.version;
+    const initialVersion = initialRoot.signed.version;
+    if (!Number.isInteger(diskVersion) || diskVersion < initialVersion) {
+      return initialRoot;
+    }
+    if (diskVersion === initialVersion) {
+      if (canonicalJson(diskRoot.signed) !== canonicalJson(initialRoot.signed)) {
+        throw new Error(
+          `Trusted root at "${trustPath}" conflicts with compiled-in root v${initialVersion}.`
+        );
+      }
+      return diskRoot;
+    }
+    const chainFile = trustedRootChainPath(trustPath);
+    if (!fs4.existsSync(chainFile)) {
+      throw new Error(
+        `Trusted root v${diskVersion} at "${trustPath}" is missing its verified rotation chain (${chainFile}).`
+      );
+    }
+    const chain = JSON.parse(fs4.readFileSync(chainFile, "utf8"));
+    if (!Array.isArray(chain) || chain.length === 0) {
+      throw new Error(`Trusted root rotation chain at "${chainFile}" is invalid.`);
+    }
+    const verified = verifyRootRotation(initialRoot, chain, /* @__PURE__ */ new Date());
+    if (verified.signed.version !== diskVersion || canonicalJson(verified.signed) !== canonicalJson(diskRoot.signed)) {
+      throw new Error(
+        `Trusted root v${diskVersion} at "${trustPath}" does not match its verified rotation chain.`
+      );
+    }
+    return verified;
   }
   if (initialRoot) {
     return initialRoot;
@@ -4640,6 +4833,9 @@ async function checkForUpdate(opts) {
     minTargetsVersion
   });
   if (!fs4.existsSync(opts.trustPath) || verifiedRoot.signed.version > trustedRoot.signed.version) {
+    if (rootChain.length > 0 && verifiedRoot.signed.version > trustedRoot.signed.version) {
+      persistTrustedRootChainAtomic(opts.trustPath, rootChain);
+    }
     persistTrustedRootAtomic(opts.trustPath, verifiedRoot);
   }
   if (opts.persistState === true) {
@@ -4702,6 +4898,9 @@ async function applyUpdate(opts) {
   });
   if (compareSemver(preTargetInfo.version, currentVersion) === 0 && !opts.force) {
     if (!fs4.existsSync(opts.trustPath) || preVerifiedRoot.signed.version > trustedRoot.signed.version) {
+      if (rootChain.length > 0 && preVerifiedRoot.signed.version > trustedRoot.signed.version) {
+        persistTrustedRootChainAtomic(opts.trustPath, rootChain);
+      }
       persistTrustedRootAtomic(opts.trustPath, preVerifiedRoot);
     }
     persistUpdateStateAtomic(opts.trustPath, {
@@ -4822,8 +5021,14 @@ function shouldAutoUpdate(input) {
   if (!cmd || cmd === "update") return false;
   if (env.NOOOPS_NO_UPDATE === "1" || env.NOOOPS_UPDATE_ENABLED === "0" || env.NOOOPS_UPDATED === "1") return false;
   if (env.VITEST && env.NOOOPS_UPDATE_ENABLED !== "1") return false;
+  if (env.SUDO_UID || env.SUDO_USER) return false;
+  if (typeof process.getuid === "function" && process.getuid() === 0) return false;
   if (!targetPath || path4.basename(targetPath) !== "cli.mjs") return false;
   try {
+    if (typeof process.getuid === "function") {
+      const st = fs4.statSync(targetPath);
+      if (st.uid !== process.getuid()) return false;
+    }
     fs4.accessSync(targetPath, fs4.constants.W_OK);
     fs4.accessSync(path4.dirname(targetPath), fs4.constants.W_OK);
   } catch {
@@ -5307,7 +5512,7 @@ function writeTextAtomic(filePath, content, mode, rootDir, dirMode) {
     if (existingStat && (existingStat.isSymbolicLink() || !existingStat.isFile())) {
       throw new Error(`Refusing to overwrite symlink: ${filePath}`);
     }
-    fs6.mkdirSync(dir, { recursive: true });
+    fs6.mkdirSync(dir, { recursive: true, mode: dirMode ?? 448 });
   }
   let targetMode = mode;
   if (targetMode === void 0 && fs6.existsSync(filePath)) {
@@ -5316,14 +5521,13 @@ function writeTextAtomic(filePath, content, mode, rootDir, dirMode) {
     } catch {
     }
   }
+  if (targetMode === void 0) {
+    targetMode = 384;
+  }
   const tmp = `${filePath}.tmp.${process.pid}.${crypto6.randomBytes(4).toString("hex")}`;
   try {
-    if (targetMode !== void 0) {
-      fs6.writeFileSync(tmp, content, { encoding: "utf8", mode: targetMode });
-      fs6.chmodSync(tmp, targetMode);
-    } else {
-      fs6.writeFileSync(tmp, content, "utf8");
-    }
+    fs6.writeFileSync(tmp, content, { encoding: "utf8", mode: targetMode });
+    fs6.chmodSync(tmp, targetMode);
     fs6.renameSync(tmp, filePath);
   } finally {
     if (fs6.existsSync(tmp)) {
@@ -5486,6 +5690,11 @@ function upsertCodexConfigToml(existing, command, args, mcpServerName = "nooops"
     `args = [${args.map((a) => `"${escapeTomlString(a)}"`).join(", ")}]`,
     CODEX_MANAGED_END
   ].join("\n");
+  const beginCount = (existing.match(new RegExp(`^[ \\t]*${escapeRegExp(CODEX_MANAGED_BEGIN)}[ \\t]*$`, "gm")) ?? []).length;
+  const endCount = (existing.match(new RegExp(`^[ \\t]*${escapeRegExp(CODEX_MANAGED_END)}[ \\t]*$`, "gm")) ?? []).length;
+  if (beginCount !== endCount || beginCount > 1) {
+    throw new Error("Malformed Codex config: unbalanced NoOops managed markers.");
+  }
   const managedRe = new RegExp(
     `^[ \\t]*${escapeRegExp(CODEX_MANAGED_BEGIN)}[\\s\\S]*?^[ \\t]*${escapeRegExp(CODEX_MANAGED_END)}[ \\t]*$`,
     "m"
@@ -6027,7 +6236,7 @@ function formatKnownHostsTarget(hostname3, port) {
   }
   return port === 22 ? hostname3 : `[${hostname3}]:${port}`;
 }
-function upsertKnownHost(knownHostsPath, hostname3, port, hostPubkey) {
+function upsertKnownHost(knownHostsPath, hostname3, port, hostPubkey, slug) {
   if (!isValidSshHostname(hostname3)) {
     throw new Error(`Invalid SSH hostname "${hostname3}".`);
   }
@@ -6041,26 +6250,43 @@ function upsertKnownHost(knownHostsPath, hostname3, port, hostPubkey) {
   const dir = path7.dirname(knownHostsPath);
   ensureSafeSshDir(dir);
   const target = formatKnownHostsTarget(hostname3.trim(), port);
-  const entry = `${target} ${parsed.normalized}`;
+  const marker = slug && isValidSshHostSlug(slug) ? ` # nooops-managed:${slug}` : " # nooops-managed";
+  const entryCore = `${target} ${parsed.normalized}`;
+  const entry = `${entryCore}${marker}`;
   const rawExisting = readSshFileIfRegular(knownHostsPath);
   const existing = rawExisting !== null ? rawExisting.split(/\r?\n/) : [];
+  const unmanagedConflict = existing.some((line) => {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith("#") || trimmed.includes("# nooops-managed")) return false;
+    const parts = trimmed.split(/\s+/);
+    if (parts.length < 3 || parts[0] !== target || parts[1] !== parsed.type) return false;
+    return `${parts[0]} ${parts[1]} ${parts[2]}` !== entryCore;
+  });
+  if (unmanagedConflict) {
+    const isolatedPath = path7.join(dir, "nooops_known_hosts");
+    const isoRes = upsertKnownHost(isolatedPath, hostname3, port, hostPubkey, slug);
+    return { ...isoRes, conflict: true, path: isolatedPath };
+  }
   let rotated = false;
   const filtered = existing.filter((line) => {
     const trimmed = line.trim();
     if (!trimmed) return false;
-    if (trimmed === entry) return false;
+    if (trimmed === entry || trimmed === entryCore) return false;
     const parts = trimmed.split(/\s+/);
-    if (parts.length >= 3 && parts[0] === target && parts[1] === parsed.type) {
+    if (parts.length >= 3 && parts[0] === target && parts[1] === parsed.type && trimmed.includes("# nooops-managed")) {
       rotated = true;
       return false;
     }
     return true;
   });
-  const alreadyPresent = existing.some((line) => line.trim() === entry);
+  const alreadyPresent = existing.some((line) => {
+    const t = line.trim();
+    return t === entry || t === entryCore;
+  });
   filtered.push(entry);
   writeSshFileAtomic(knownHostsPath, `${filtered.join("\n")}
 `, 384);
-  return { updated: !alreadyPresent, rotated, target };
+  return { updated: !alreadyPresent, rotated, conflict: false, target, path: knownHostsPath };
 }
 function renderSshConfigBlock(entry) {
   if (!isValidSshHostSlug(entry.slug)) {
@@ -6078,6 +6304,9 @@ function renderSshConfigBlock(entry) {
   if (typeof entry.identityFile !== "string" || !entry.identityFile.trim() || /[\r\n\0"]/.test(entry.identityFile)) {
     throw new Error("Invalid SSH IdentityFile path.");
   }
+  if (entry.userKnownHostsFile !== void 0 && (typeof entry.userKnownHostsFile !== "string" || !entry.userKnownHostsFile.trim() || /[\r\n\0"]/.test(entry.userKnownHostsFile))) {
+    throw new Error("Invalid SSH UserKnownHostsFile path.");
+  }
   const lines = [
     `# nooops:start ${entry.slug}`,
     `Host ${entry.slug}`,
@@ -6090,8 +6319,14 @@ function renderSshConfigBlock(entry) {
     `  User ${entry.user}`,
     `  IdentityFile "${entry.identityFile}"`,
     `  IdentitiesOnly yes`,
-    `# nooops:end ${entry.slug}`
+    `  ForwardAgent no`,
+    `  ClearAllForwardings yes`,
+    `  PermitLocalCommand no`
   );
+  if (entry.userKnownHostsFile) {
+    lines.push(`  UserKnownHostsFile "${entry.userKnownHostsFile}"`);
+  }
+  lines.push(`# nooops:end ${entry.slug}`);
   return lines.join("\n");
 }
 function upsertSshConfigBlock(configPath, entry) {
@@ -6154,11 +6389,14 @@ function upsertSshConfigBlock(configPath, entry) {
     );
   }
   if (!replaced) {
-    while (out.length > 0 && out[out.length - 1] === "") {
-      out.pop();
+    while (out.length > 0 && out[0] === "") {
+      out.shift();
     }
-    if (out.length > 0) out.push("");
-    out.push(block);
+    if (out.length > 0) {
+      out.unshift(block, "");
+    } else {
+      out.push(block);
+    }
   }
   const finalText = `${out.join("\n").replace(/\n{3,}/g, "\n\n").trimEnd()}
 `;
@@ -6411,6 +6649,11 @@ ${panel}
     throw new Error("Server returned an invalid Linux username.");
   }
   const approvedSlug = approvedHost.slug;
+  if (hostHint && approvedSlug.toLowerCase() !== hostHint.trim().toLowerCase()) {
+    throw new Error(
+      `Server returned host "${approvedSlug}", which does not match requested host "${stripControlChars(hostHint)}". Aborting.`
+    );
+  }
   const approvedHostname = approvedHost.hostname;
   const approvedPort = approvedHost.port;
   const approvedHostPubkey = approvedHost.host_pubkey;
@@ -6422,21 +6665,27 @@ ${panel}
 `);
   const knownHostsPath = path7.join(sshDir, "known_hosts");
   const configPath = path7.join(sshDir, "config");
-  const kh = upsertKnownHost(knownHostsPath, approvedHostname, approvedPort, approvedHostPubkey);
-  if (kh.rotated) {
+  const kh = upsertKnownHost(knownHostsPath, approvedHostname, approvedPort, approvedHostPubkey, approvedSlug);
+  if (kh.conflict) {
     writeErr(
-      `  ${theme.warn} ${theme.amber(`Notice: rotated existing host key for ${kh.target} in ${knownHostsPath}`)}
+      `  ${theme.warn} ${theme.amber(`Warning: ${knownHostsPath} already has a different key for ${kh.target}; left untouched and isolated NoOops pin in ${kh.path}.`)}
+`
+    );
+  } else if (kh.rotated) {
+    writeErr(
+      `  ${theme.warn} ${theme.amber(`Notice: rotated existing NoOops host key for ${kh.target} in ${kh.path}`)}
 `
     );
   }
-  writeErr(`  ${theme.ok} Pinned host key in ${theme.muted(knownHostsPath)} (${kh.target})
+  writeErr(`  ${theme.ok} Pinned host key in ${theme.muted(kh.path)} (${kh.target})
 `);
   upsertSshConfigBlock(configPath, {
     slug: approvedSlug,
     hostname: approvedHostname,
     port: approvedPort,
     user: approvedUser,
-    identityFile: key.privateKeyPath
+    identityFile: key.privateKeyPath,
+    ...kh.conflict ? { userKnownHostsFile: kh.path } : {}
   });
   writeErr(`  ${theme.ok} Updated ${theme.muted(configPath)} with Host ${theme.bright(approvedSlug)}
 `);
@@ -6446,7 +6695,21 @@ ${panel}
     for (let attempt = 1; attempt <= 3; attempt++) {
       const check = runSpawn(
         "ssh",
-        ["-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "--", approvedSlug, "echo NOOOPS_SSH_OK"],
+        [
+          "-o",
+          "BatchMode=yes",
+          "-o",
+          "ConnectTimeout=5",
+          "-o",
+          "ForwardAgent=no",
+          "-o",
+          "ClearAllForwardings=yes",
+          "-o",
+          "PermitLocalCommand=no",
+          "--",
+          approvedSlug,
+          "echo NOOOPS_SSH_OK"
+        ],
         { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }
       );
       if (!check.error && check.status === 0 && (check.stdout || "").includes("NOOOPS_SSH_OK")) {
@@ -6521,7 +6784,21 @@ async function cmdSshStatus(args, opts) {
       if (!noProbe) {
         const res = runSpawn(
           "ssh",
-          ["-o", "BatchMode=yes", "-o", "ConnectTimeout=4", "--", h.slug, "echo OK"],
+          [
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "ConnectTimeout=4",
+            "-o",
+            "ForwardAgent=no",
+            "-o",
+            "ClearAllForwardings=yes",
+            "-o",
+            "PermitLocalCommand=no",
+            "--",
+            h.slug,
+            "echo OK"
+          ],
           { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }
         );
         state = !res.error && res.status === 0 ? theme.green("reachable") : theme.amber("unreachable or revoked");
@@ -6694,6 +6971,38 @@ async function cmdSshHost(args, opts) {
   }
   let url = explicitUrl ?? readExistingSessionUrl(sessionFile, env) ?? DEFAULT_CLOUD_URL;
   url = normalizeTrustedServerUrl(url);
+  if (platform === "linux" && !explicitUrl) {
+    const uid = opts?.uid !== void 0 ? opts.uid : typeof process.getuid === "function" ? process.getuid() : null;
+    const cfgCandidates = [
+      uid !== null && uid > 0 ? `/etc/nooops/users/${uid}/config.json` : null,
+      "/etc/nooops/config.json"
+    ].filter((p) => Boolean(p));
+    for (const cfgPath of cfgCandidates) {
+      try {
+        if (!fs7.existsSync(cfgPath)) continue;
+        const raw = JSON.parse(fs7.readFileSync(cfgPath, "utf8"));
+        if (Array.isArray(raw.allowedServerUrls) && raw.allowedServerUrls.length > 0) {
+          const allowed = raw.allowedServerUrls.filter((u) => typeof u === "string").map((u) => {
+            try {
+              return normalizeTrustedServerUrl(u);
+            } catch {
+              return "";
+            }
+          }).filter(Boolean);
+          if (allowed.length > 0 && !allowed.includes(url)) {
+            throw new Error(
+              `Refusing sudo SSH host enrollment against "${url}" because it is not listed in ${cfgPath} allowedServerUrls. Pass --url explicitly if intended.`
+            );
+          }
+          break;
+        }
+      } catch (err) {
+        if (err instanceof Error && err.message.startsWith("Refusing sudo SSH host enrollment")) {
+          throw err;
+        }
+      }
+    }
+  }
   const isWin = platform === "win32";
   const scriptText = isWin ? sshHostWindowsInstallScript(url) : sshHostInstallScript(url);
   if (!scriptText.trim()) {
@@ -6968,6 +7277,12 @@ function resolveAutoScope(savedScope, grantedScopes, env = process.env, cwd = pr
     }
     const exactGrant = grantedScopes.find((g) => g.toLowerCase() === lowerGit);
     if (exactGrant) {
+      if (cleanSaved && cleanSaved.toLowerCase() !== lowerGit && !env.VITEST) {
+        process.stderr.write(
+          `[nooops] Using git-detected scope "${exactGrant}" (session default is "${cleanSaved}"; pass --scope to override).
+`
+        );
+      }
       return { scope: exactGrant, source: "git" };
     }
     if (!cleanSaved) {
@@ -7313,42 +7628,60 @@ async function loadSessionMetadata(opts) {
     parsed.url = normalizeTrustedServerUrl(parsed.url);
     parsed.activeScope = resolveAutoScope(parsed.activeScope, parsed.scopes ?? [], env).scope;
   }
-  if (parsed?.tokenStorage === "systemd-daemon" || !parsed && socketPath && fs8.existsSync(socketPath)) {
+  if (parsed?.tokenStorage === "systemd-daemon" || !parsed && socketPath && fs8.existsSync(socketPath) || parsed && process.platform === "linux" && !env.VITEST && socketPath && fs8.existsSync(socketPath)) {
     if (!socketPath) {
       throw new Error("nooopsd socket path is disabled.");
     }
-    const dStatus = await daemonRequest(
-      socketPath,
-      "status",
-      {},
-      void 0,
-      buildDaemonRpcOpts(opts, env)
-    );
-    if (!dStatus.paired || !dStatus.serverUrl || !dStatus.deviceId) {
-      throw new Error("nooopsd is running but not paired. Run `nooops connect` first.");
-    }
-    const daemonUrl = normalizeTrustedServerUrl(dStatus.serverUrl);
-    if (parsed) {
-      if (parsed.url !== daemonUrl) {
-        throw new Error(
-          `Trusted server mismatch: session.json points to "${parsed.url}", but nooopsd is bound to "${daemonUrl}". Changing the server requires explicit re-pairing with \`nooops connect --url ${parsed.url}\`.`
+    let dStatus = null;
+    if (parsed?.tokenStorage === "systemd-daemon" || !parsed) {
+      dStatus = await daemonRequest(
+        socketPath,
+        "status",
+        {},
+        void 0,
+        buildDaemonRpcOpts(opts, env)
+      );
+    } else {
+      try {
+        const candidate = await daemonRequest(
+          socketPath,
+          "status",
+          {},
+          void 0,
+          buildDaemonRpcOpts(opts, env)
         );
-      }
-      if (parsed.deviceId !== dStatus.deviceId) {
-        throw new Error("Device identity mismatch between session.json and nooopsd.");
+        if (candidate?.paired) dStatus = candidate;
+      } catch {
+        dStatus = null;
       }
     }
-    return {
-      url: daemonUrl,
-      deviceId: dStatus.deviceId,
-      deviceToken: "",
-      tokenStorage: "systemd-daemon",
-      scopes: parsed?.scopes ?? dStatus.scopes ?? [],
-      activeScope: resolveAutoScope(parsed?.activeScope ?? null, parsed?.scopes ?? dStatus.scopes ?? [], env).scope,
-      expiresAt: dStatus.expiresAt ?? parsed?.expiresAt ?? null,
-      legacyUnbound: false,
-      daemonProtectionMode: dStatus.protectionMode
-    };
+    if (dStatus) {
+      if (!dStatus.paired || !dStatus.serverUrl || !dStatus.deviceId) {
+        throw new Error("nooopsd is running but not paired. Run `nooops connect` first.");
+      }
+      const daemonUrl = normalizeTrustedServerUrl(dStatus.serverUrl);
+      if (parsed) {
+        if (parsed.url !== daemonUrl) {
+          throw new Error(
+            `Trusted server mismatch: session.json points to "${parsed.url}", but nooopsd is bound to "${daemonUrl}". Changing the server requires explicit re-pairing with \`nooops connect --url ${parsed.url}\`.`
+          );
+        }
+        if (parsed.deviceId !== dStatus.deviceId) {
+          throw new Error("Device identity mismatch between session.json and nooopsd.");
+        }
+      }
+      return {
+        url: daemonUrl,
+        deviceId: dStatus.deviceId,
+        deviceToken: "",
+        tokenStorage: "systemd-daemon",
+        scopes: parsed?.scopes ?? dStatus.scopes ?? [],
+        activeScope: resolveAutoScope(parsed?.activeScope ?? null, parsed?.scopes ?? dStatus.scopes ?? [], env).scope,
+        expiresAt: dStatus.expiresAt ?? parsed?.expiresAt ?? null,
+        legacyUnbound: false,
+        daemonProtectionMode: dStatus.protectionMode
+      };
+    }
   }
   if (!parsed) {
     throw new Error("Not connected. Run `nooops connect` first.");
@@ -8304,11 +8637,9 @@ async function cmdEnv(args) {
   } else {
     const sess = await loadSession();
     output = buildEnvExports(sess.url, scope, sess.deviceToken, shell);
-    if (process.stderr.isTTY) {
-      console.error(
-        `${errTheme.warn} ${errTheme.amber("This output contains your device token. Keep it private and use it only with trusted apps.")}`
-      );
-    }
+    console.error(
+      process.stderr.isTTY ? `${errTheme.warn} ${errTheme.amber("Exporting raw device token because nooopsd is not active. Install nooopsd for short-lived loopback tokens.")}` : "[nooops] Warning: Exporting raw device token because nooopsd is not active. Install nooopsd for short-lived loopback tokens."
+    );
   }
   process.stdout.write(`${output}
 `);
@@ -8537,7 +8868,8 @@ async function cmdRecover(args) {
   console.error("Recovery prints decrypted secrets. Use a private terminal and keep the output private.");
   const passphrase = await promptSecretStderr("Backup passphrase: ");
   const plaintext = await decryptBackupOffline(passphrase, bundleJson);
-  process.stdout.write(`${plaintext}
+  const safeOut = process.stdout.isTTY ? plaintext.replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]/g, "") : plaintext;
+  process.stdout.write(`${safeOut}
 `);
 }
 var NOOOPS_SKILL_MD = `---
@@ -8725,6 +9057,9 @@ async function cmdMcp() {
             }
           });
         } else if (toolName === "nooops_use") {
+          if (process.env.NOOOPS_SCOPE?.trim()) {
+            throw new Error("Scope is pinned by NOOOPS_SCOPE for this session and cannot be changed via nooops_use.");
+          }
           const scope = String(args.scope ?? "").trim();
           validateScope(scope);
           mcpActiveScope = scope;
@@ -8929,10 +9264,16 @@ async function cmdUpdate(args) {
   let releaseOrigin;
   let basePath;
   let trustPath = path8.join(SESSION_DIR, "trusted-root.json");
+  const allowTestFlags = Boolean(process.env.VITEST && process.env.NOOOPS_ALLOW_TEST_UPDATER_FLAGS === "1");
   for (let i = 0; i < args.length; i++) {
-    if (args[i] === "--origin" && args[i + 1]) releaseOrigin = args[++i];
-    else if (args[i] === "--base-path" && args[i + 1]) basePath = args[++i];
-    else if (args[i] === "--trust" && args[i + 1]) trustPath = args[++i];
+    if ((args[i] === "--origin" || args[i] === "--trust" || args[i] === "--base-path") && args[i + 1]) {
+      if (!allowTestFlags) {
+        throw new Error(`Flag "${args[i]}" is disabled in production builds.`);
+      }
+      if (args[i] === "--origin") releaseOrigin = args[++i];
+      else if (args[i] === "--base-path") basePath = args[++i];
+      else if (args[i] === "--trust") trustPath = args[++i];
+    }
   }
   if (checkOnly) {
     const res = await checkForUpdate({
