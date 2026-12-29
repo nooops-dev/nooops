@@ -1,15 +1,15 @@
 {
   "signed": {
     "type": "timestamp",
-    "version": 121,
-    "expires": "2027-01-05T17:05:02.402Z",
-    "targetsVersion": 19,
-    "targetsSha256": "bac19b92cd846049e2f8b1d25c5a3843c9c063d751b9b4dcfa35ba148eb467cc"
+    "version": 122,
+    "expires": "2027-01-05T20:27:55.237Z",
+    "targetsVersion": 20,
+    "targetsSha256": "60311fe1d0839011c6c7d261afe3316a5ccf486167141a647a3878ff302c13ed"
   },
   "signatures": [
     {
       "keyid": "929cfc99e8504559",
-      "sig": "K3LV4lvtZjNg2g5Wu6cxHoQzsdZV/T362o3zf2eR/FYYraZJLfiy7bBGdh3pvVNvlLA98VPw6sf/lBHSb0gJBw=="
+      "sig": "WrvSLnsEBEGJ+uifOGLvH496bpV3BrAAjsnmukRhMbhT43NhCGoLZ3NhteJBBRnL8RYJgMZfxNRcXYdmiwA4Bg=="
     }
   ]
 }

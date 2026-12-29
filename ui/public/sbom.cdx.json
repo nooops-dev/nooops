@@ -3,7 +3,7 @@
   "specVersion": "1.5",
   "version": 1,
   "metadata": {
-    "timestamp": "2026-12-29T17:03:02.000Z",
+    "timestamp": "2026-12-29T20:19:56.000Z",
     "tools": [
       {
         "vendor": "NoOops",
@@ -14,8 +14,8 @@
     "component": {
       "type": "application",
       "name": "nooops",
-      "version": "0.1.18",
-      "purl": "pkg:npm/nooops@0.1.18",
+      "version": "0.1.19",
+      "purl": "pkg:npm/nooops@0.1.19",
       "licenses": [
         {
           "license": {
@@ -89,8 +89,8 @@
     {
       "type": "application",
       "name": "@nooops/cli",
-      "version": "0.1.18",
-      "purl": "pkg:npm/%40nooops/cli@0.1.18",
+      "version": "0.1.19",
+      "purl": "pkg:npm/%40nooops/cli@0.1.19",
       "scope": "required",
       "licenses": [
         {
@@ -465,8 +465,8 @@
     {
       "type": "application",
       "name": "nooopsd",
-      "version": "0.1.18",
-      "purl": "pkg:generic/nooops/nooopsd@0.1.18",
+      "version": "0.1.19",
+      "purl": "pkg:generic/nooops/nooopsd@0.1.19",
       "scope": "required",
       "licenses": [
         {
@@ -478,7 +478,7 @@
       "hashes": [
         {
           "alg": "SHA-256",
-          "content": "f02ec95640c9000f957bbb8b50df5ec6a9b5555a7847d97c56e06944a1e0746b"
+          "content": "9d0d56418df0f5272bcf1b4cf7ba75c4c7864cd591569edf6ee46b2a53e20114"
         }
       ]
     },
