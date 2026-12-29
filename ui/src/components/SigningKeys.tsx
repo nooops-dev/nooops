@@ -48,7 +48,7 @@ const PRESET_GROUPS: DropdownGroup<SigningKeyPreset>[] = [
   {
     title: "Signing preset",
     options: [
-      { value: "openface-witness", label: "OpenFace Witness (v1 + v2 attestations)" },
+      { value: "openface-witness", label: "OpenFace Witness" },
       { value: "raw-prefixed", label: "Prefixed Ed25519 (arbitrary domain prefix)" },
     ],
   },
@@ -230,7 +230,9 @@ export function SigningKeyForm({ existing, place, places, checkSession, onDraft,
                 onChange={(e) => setAllowLegacyV1(e.target.checked)}
                 className="rounded border-[#29313A] bg-[#0B141B]"
               />
-              Also return legacy unprefixed v1 signature (only if needed by older verifiers)
+              <span><strong>OpenFace compatibility (v1 + v2)</strong>. Required for the OpenFace catalog.
+                The v1 signature covers only the digest. Use a dedicated key. This choice is permanent.
+                Leave unchecked for v2 only.</span>
             </label>
           )}
         </div>
@@ -701,6 +703,9 @@ export function SigningKeyRow({
 
                 <div className="flex flex-wrap gap-x-6 gap-y-1 text-xs text-[#A3ACB6]">
                   <span>Preset: <span className="text-[#DAE3EE]">{presetLabel(item.preset)}</span></span>
+                  {isWitness && <span>{item.config.allow_legacy_v1 === false
+                    ? "v2 only. Create a key with OpenFace compatibility to pair a witness."
+                    : "OpenFace compatible (v1 + v2)"}</span>}
                   {isWitness && item.config.witness_id && (
                     <span>Witness ID: <span className="font-mono text-[#DAE3EE]">{item.config.witness_id}</span></span>
                   )}

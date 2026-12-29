@@ -1119,6 +1119,21 @@ adminRoutes.delete("/secrets/:id", async (c) => {
 
 // ── Phone Device Approval & Management ───────────────────────────────────────
 
+async function witnessForPairing(db: D1Database, keyId: string, adminId: string) {
+  const key = await db.prepare(
+    `SELECT sk.name, sk.config_json, o.slug, r.name AS repo
+     FROM signing_keys sk JOIN orgs o ON o.id = sk.org_id
+     LEFT JOIN repos r ON r.id = sk.repo_id
+     WHERE sk.id = ? AND o.owner_admin_id = ? AND sk.preset = 'openface-witness' AND sk.enabled = 1`,
+  ).bind(keyId, adminId).first<{ name: string; slug: string; repo: string | null; config_json: string }>();
+  if (!key) return { error: "Choose an enabled OpenFace witness key from your Vault." } as const;
+  const config = JSON.parse(key.config_json);
+  if (!config?.witness_id || (config.allow_legacy_v1 !== undefined && config.allow_legacy_v1 !== true)) {
+    return { error: "OpenFace requires v1 and v2 signatures. Create a dedicated key with OpenFace compatibility enabled, then pair again." } as const;
+  }
+  return { key } as const;
+}
+
 adminRoutes.get("/device/pending", async (c) => {
   const admin = c.get("admin");
   const code = (c.req.query("code") ?? "").trim().toUpperCase();
@@ -1162,13 +1177,8 @@ adminRoutes.get("/device/pending", async (c) => {
   }
   if (row.kind === "device" && row.allowed_services_json) {
     const [keyId] = JSON.parse(row.allowed_services_json);
-    const key = await c.env.DB.prepare(
-      `SELECT sk.name, o.slug, r.name AS repo
-       FROM signing_keys sk JOIN orgs o ON o.id = sk.org_id
-       LEFT JOIN repos r ON r.id = sk.repo_id
-       WHERE sk.id = ? AND o.owner_admin_id = ? AND sk.preset = 'openface-witness' AND sk.enabled = 1`,
-    ).bind(keyId, admin.adminId).first<{ name: string; slug: string; repo: string | null }>();
-    if (!key) return c.json({ error: "Choose an enabled OpenFace witness key from your Vault." }, 400);
+    const { key, error } = await witnessForPairing(c.env.DB, keyId, admin.adminId);
+    if (!key) return c.json({ error }, 400);
     row.requested_scope = key.repo ? `${key.slug}/${key.repo}` : key.slug;
     return c.json({ request: { ...row, signing_key_id: keyId, signing_key_name: key.name } });
   }
@@ -1437,6 +1447,12 @@ adminRoutes.post("/device/approve", async (c) => {
 
   if (reqKindRow.allowed_services_json && reqKindRow.allowed_services_json !== allowedServicesJson) {
     return c.json({ error: "This pairing requires the requested signing key as its only allowed service." }, 400);
+  }
+
+  if (reqKindRow.allowed_services_json) {
+    const [keyId] = JSON.parse(reqKindRow.allowed_services_json);
+    const { error } = await witnessForPairing(c.env.DB, keyId, admin.adminId);
+    if (error) return c.json({ error }, 400);
   }
 
   let dailyCallLimit: number | null = null;
@@ -2120,6 +2136,7 @@ adminRoutes.post("/backup/restore", async (c) => {
     passphrase?: string;
     totp_code?: string;
     bundle?: BackupBundle;
+    confirm_legacy_openface?: boolean;
     confirm_origin_changes?: boolean;
   } | null;
   if (!body?.passphrase || !body.bundle || !body.totp_code) {
@@ -2683,7 +2700,7 @@ adminRoutes.post("/backup/restore", async (c) => {
     if (repoId ? targetRepoToOrg.get(repoId) !== orgId : envId) return null;
     if (envId && targetEnvToRepo.get(envId) !== repoId) return null;
     return { orgId, repoId, envId };
-  });
+  }, body.confirm_legacy_openface === true);
   if (typeof signingKeyStmts === "string") return c.json({ error: signingKeyStmts }, 400);
   stmts.push(...signingKeyStmts);
 

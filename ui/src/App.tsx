@@ -1518,6 +1518,7 @@ export default function App() {
   const restoreInputRef = useRef<HTMLInputElement | null>(null);
   const [restorePass, setRestorePass] = useState("");
   const [restorePassVisible, setRestorePassVisible] = useState(false);
+  const [restoreLegacy, setRestoreLegacy] = useState(false);
   const [restoreTotp, setRestoreTotp] = useState("");
   const [restoreBusy, setRestoreBusy] = useState(false);
 
@@ -1745,6 +1746,7 @@ export default function App() {
     setRestoreBundle(null);
     setRestorePass("");
     setRestoreTotp("");
+    setRestoreLegacy(false);
     setCurrPw("");
     setNewPw("");
     setChangePwTotp("");
@@ -3306,6 +3308,7 @@ export default function App() {
   }
 
   function clearRestoreFile() {
+    setRestoreLegacy(false);
     setRestoreFileName("");
     setRestoreFileSize(0);
     setRestoreBundle(null);
@@ -3331,6 +3334,7 @@ export default function App() {
       if (!parsed || parsed.format !== "nooops-backup-v1" || typeof parsed.ciphertext_b64 !== "string") {
         throw new Error("That file does not look like a NoOops backup (.nps).");
       }
+      setRestoreLegacy(false);
       setRestoreFileName(file.name);
       setRestoreFileSize(file.size);
       setRestoreBundle(parsed);
@@ -3364,6 +3368,7 @@ export default function App() {
           passphrase: restorePass,
           totp_code: restoreTotp,
           bundle: restoreBundle,
+          confirm_legacy_openface: restoreLegacy,
         }),
       });
       clearRestoreFile();
@@ -3381,6 +3386,7 @@ export default function App() {
       ].filter(Boolean);
       setPrivacyMsg(`Backup restored: ${parts.join(", ")} imported into your vault.`);
     } catch (e) {
+      setRestoreTotp("");
       setErr(e instanceof Error ? e.message : "Backup restore failed");
     } finally {
       setRestoreBusy(false);
@@ -6627,6 +6633,11 @@ export default function App() {
                     </button>
                   </div>
                 </div>
+                <label className="flex items-start gap-2 text-xs text-ink-secondary">
+                  <input type="checkbox" checked={restoreLegacy} onChange={e => setRestoreLegacy(e.target.checked)} />
+                  Confirm OpenFace compatibility for older witness keys. This restores their original v1 and v2 signatures.
+                  Only enable this for dedicated witness keys. Newer keys retain their saved settings.
+                </label>
                 <div className="mt-auto flex flex-wrap items-end justify-between gap-3 border-t border-[#29313A] pt-3">
                   <div className="space-y-1">
                     <label htmlFor="restoreTotp" className="block text-xs text-[#A3ACB6]">Authenticator code</label>

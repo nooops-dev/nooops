@@ -42,6 +42,13 @@ node -e "crypto.subtle.generateKey({name:'ECDSA',namedCurve:'P-256'},true,['sign
 Changing the pair later disconnects every enrolled phone; each must be set up again. Without these two values phone approval stays off and dashboard approval keeps working.
 
 ## 4. Build & Deploy
+
+Use a clean checkout and Node 22.18 or later. Run `npm run build:deploy` to check
+the UI and signed downloads locally. This preserves the last signed CLI and daemon
+even when the source version is ahead. If you built a local CLI in ui/public,
+switch to a clean checkout first. Never regenerate checksums to bypass a failure.
+
+The command below also uploads the Worker. Use it only for an approved deployment.
 ```bash
 npm ci
 npm run deploy

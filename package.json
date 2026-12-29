@@ -13,6 +13,7 @@
     "typecheck": "npm run typecheck --workspaces --if-present",
     "build": "npm run build -w @nooops/cli && npm run build -w @nooops/ui",
     "test": "npm test --workspaces --if-present",
-    "deploy": "npm run build && npx wrangler deploy --config worker/wrangler.toml"
+    "build:deploy": "npm run build -w @nooops/ui && node --experimental-strip-types scripts/check-deploy.mjs",
+    "deploy": "npm run build:deploy && wrangler deploy --config worker/wrangler.toml"
   }
 }

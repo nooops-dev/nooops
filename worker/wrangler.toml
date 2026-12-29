@@ -1,5 +1,5 @@
 name = "nooops"
-main = "src/index.ts"
+main = "src/cloudflare.ts"
 compatibility_date = "2024-12-01"
 compatibility_flags = ["nodejs_compat"]
 routes = [{ pattern = "app.nooops.dev", custom_domain = true }]
