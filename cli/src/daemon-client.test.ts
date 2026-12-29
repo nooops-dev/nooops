@@ -4,7 +4,8 @@ import * as net from "node:net";
 import * as os from "node:os";
 import * as path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { cmdEnv } from "./index.js";
 import {
   CALL_TIMEOUT_MS,
   daemonRequest,
@@ -289,6 +290,27 @@ describe("nooopsd idle exit", () => {
     return daemon;
   };
   const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+  it("exports only a local token and never falls back to a device token when minting fails", async () => {
+    const daemon = await start({});
+    const opts = { sessionDir: makeDir(), daemonSocketPath: daemon.socketPath, env: { VITEST: "1" } };
+    await daemonRequest(daemon.socketPath, "pair", {
+      serverUrl: "https://app.nooops.dev", deviceId: "d", deviceToken: "synthetic-permanent", scopes: ["o/r"],
+    }, 2000, { allowCustomSocket: true, env: { NOOOPS_ALLOW_UNSAFE_SOCKET: "1" } });
+    const stdout = vi.spyOn(process.stdout, "write").mockReturnValue(true);
+    try {
+      await cmdEnv(["--scope", "o/r"], opts);
+      await cmdEnv(["--scope", "o/r", "--allow-device-token"], opts);
+      await expect(cmdEnv(["--scope", "o/other", "--allow-device-token"], opts)).rejects.toThrow(/not granted/);
+      expect(stdout).toHaveBeenCalledTimes(2);
+      for (const [text] of stdout.mock.calls) {
+        expect(text).toContain("nooops_local_");
+        expect(text).not.toContain("synthetic-permanent");
+      }
+    } finally {
+      stdout.mockRestore();
+    }
+  });
 
   it("leaves when nobody uses it", async () => {
     let idle = 0;

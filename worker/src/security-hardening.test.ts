@@ -493,13 +493,19 @@ describe("security hardening", () => {
       "https://metadata.google.internal",
       "https://api.example.com:8443",
     ]) {
-      const r = await req("POST", "/api/services", { name: "Bad", base_url: badUrl });
+      const r = await req("POST", "/api/services", { name: "Bad", base_url: badUrl, confirm_base_url: badUrl });
       expect(r.status, badUrl).toBe(400);
     }
 
     // Valid custom service creation + PATCH requires TOTP on path / auth_header / auth_prefix change
+    const url = "https://api.example.com/v1";
+    for (const confirm_base_url of [undefined, "https://api.example.com"]) {
+      const rejected = await req("POST", "/api/services", { name: "Good API", base_url: url, confirm_base_url });
+      expect(rejected.status).toBe(400);
+    }
     const created = await req("POST", "/api/services", {
       name: "Good API",
+      confirm_base_url: url,
       base_url: "https://api.example.com/v1",
       auth_header: "X-Key",
       auth_prefix: "Token ",
@@ -525,6 +531,7 @@ describe("security hardening", () => {
         await req("PATCH", `/api/services/${svcId}`, {
           name: "Good API",
           base_url: "https://api.example.com/v2",
+          confirm_base_url: "https://api.example.com/v2",
           auth_header: "X-Key",
           auth_prefix: "Token ",
         })
@@ -547,6 +554,7 @@ describe("security hardening", () => {
         await req("PATCH", `/api/services/${svcId}`, {
           name: "Good API",
           base_url: "https://api.example.com/v2",
+          confirm_base_url: "https://api.example.com/v2",
           auth_header: "Authorization",
           auth_prefix: "Bearer ",
           totp_code: totpCode,

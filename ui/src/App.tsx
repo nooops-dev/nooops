@@ -1,3 +1,4 @@
+import { reviewServiceDestination } from "./serviceDestination.js";
 import { outcomeLabel } from "./auditLabels.js";
 import { Dropdown } from "./components/Dropdown.js";
 import type { DropdownGroup, DropdownOption } from "./components/Dropdown.js";
@@ -176,6 +177,7 @@ interface DeviceRow {
   daily_call_limit?: number | null;
   daily_calls_used?: number;
   daily_calls_day?: string | null;
+  github_repo_only?: number;
   daily_spend_limit_micro_usd?: number | null;
   daily_spend_used_micro_usd?: number;
   daily_spend_day?: string | null;
@@ -321,6 +323,21 @@ function formatAllowedServicesText(json: string | null | undefined): string {
   }
 }
 
+function GitHubRepoRestriction({ checked, onChange }: { checked: boolean; onChange: (value: boolean) => void }) {
+  return (
+    <label className="flex items-start gap-2 text-xs">
+      <input type="checkbox" checked={checked} onChange={(e) => onChange(e.target.checked)} />
+      <span>
+        <strong>Limit GitHub API paths to the selected repository</strong>
+        <span className="block mt-1 text-ink-secondary">
+          Allows only api.github.com/repos/owner/repo paths matching the current scope.
+          Blocks GraphQL and account routes. Use a fine-grained GitHub token too.
+        </span>
+      </span>
+    </label>
+  );
+}
+
 function formatPolicyLabel(preset: DevicePolicyPreset | undefined): string {
   if (preset === "read-only") return "Read-only";
   if (preset === "developer") return "Developer";
@@ -338,7 +355,7 @@ function getTodayDailySpendMicroUsd(d: DeviceRow): number {
 }
 
 function formatUsdMicro(microUsd: number): string {
-  return `$${(microUsd / 1_000_000).toFixed(2)}`;
+  return `$${(microUsd / 1_000_000).toFixed(microUsd % 10000 === 0 ? 2 : 6)}`;
 }
 
 function toEpochMs(ts: number): number {
@@ -648,13 +665,49 @@ function savedAccess(secret: SecretMeta) {
   return isReadOnly(secret.endpoints_json) ? "read" : "full";
 }
 
+function useServiceDestination(currentUrl?: string) {
+  const [baseUrl, setBaseUrl] = useState(currentUrl ?? "");
+  const [confirmedUrl, setConfirmedUrl] = useState("");
+  const review = reviewServiceDestination(baseUrl, confirmedUrl, currentUrl);
+  function changeUrl(value: string) {
+    setBaseUrl(value);
+    setConfirmedUrl("");
+  }
+  return { ...review, baseUrl, changeUrl, currentUrl, confirmedUrl, setConfirmedUrl };
+}
+
+function DestinationReview({ review, inUseCount = 0 }: {
+  review: ReturnType<typeof useServiceDestination>;
+  inUseCount?: number;
+}) {
+  const { baseUrl, destination, changed, currentUrl, confirmedUrl, setConfirmedUrl } = review;
+  if (!baseUrl.trim() || !changed) return null;
+  if (!destination) {
+    return <p className="text-xs text-warn">Enter an HTTPS URL without credentials, a custom port, query or fragment.</p>;
+  }
+  return (
+    <div className="glass-well rounded-lg p-3 space-y-2 text-xs">
+      {currentUrl && <p className="break-all text-ink-secondary">Current URL <code>{currentUrl}</code></p>}
+      <p className="break-all text-warn">Send credentials to <code>{destination}</code></p>
+      <p>This service receives the real API key and can disguise it in a response.
+        {inUseCount > 0 && ` This change affects ${inUseCount} saved ${inUseCount === 1 ? "key" : "keys"}.`}</p>
+      <label className="flex gap-2 items-start">
+        <input type="checkbox" required checked={confirmedUrl === destination}
+          onChange={(e) => setConfirmedUrl(e.target.checked ? destination : "")} />
+        I verified the domain and path and trust this service with my credentials.
+      </label>
+    </div>
+  );
+}
+
 function useServiceDraft() {
   const [newService, setNewService] = useState("");
   const serviceMenu = useDisclosure();
   const [serviceFilter, setServiceFilter] = useState("");
   const [accessPreset, setAccessPreset] = useState<"read" | "full">("full");
   const [customName, setCustomName] = useState("");
-  const [customBaseUrl, setCustomBaseUrl] = useState("");
+  const review = useServiceDestination();
+  const canSaveService = newService === "__custom__" ? Boolean(review.fields) : Boolean(newService);
   const [customAuthHeader, setCustomAuthHeader] = useState("Authorization");
   const [customAuthPrefix, setCustomAuthPrefix] = useState("Bearer ");
   const [customIcon, setCustomIcon] = useState("");
@@ -665,7 +718,7 @@ function useServiceDraft() {
     setServiceFilter("");
     serviceMenu.setOpen(false);
     setCustomName("");
-    setCustomBaseUrl("");
+    review.changeUrl("");
     setCustomBrandId("");
     setCustomIcon("");
     setCustomAuthHeader("Authorization");
@@ -673,15 +726,16 @@ function useServiceDraft() {
   }
   async function resolveService(append: (service: ServiceDef) => void) {
     if (newService !== "__custom__") return newService;
+    if (!review.fields) throw new Error("Verify the service destination before saving.");
     const created = await api<{ service: ServiceDef }>("/api/services", {
       method: "POST",
-      body: JSON.stringify({ name: customName, base_url: customBaseUrl, auth_header: customAuthHeader, auth_prefix: customAuthPrefix, icon_data_url: customIcon || undefined, brand_id: customBrandId || undefined }),
+      body: JSON.stringify({ name: customName, ...review.fields, auth_header: customAuthHeader, auth_prefix: customAuthPrefix, icon_data_url: customIcon || undefined, brand_id: customBrandId || undefined }),
     });
     append(created.service);
     setNewService(created.service.id);
     return created.service.id;
   }
-  return { reset, resolveService, newService, setNewService, serviceMenu, serviceFilter, setServiceFilter, accessPreset, setAccessPreset, customName, setCustomName, customBaseUrl, setCustomBaseUrl, customAuthHeader, setCustomAuthHeader, customAuthPrefix, setCustomAuthPrefix, customIcon, setCustomIcon, customBrandId, setCustomBrandId };
+  return { reset, resolveService, review, canSaveService, newService, setNewService, serviceMenu, serviceFilter, setServiceFilter, accessPreset, setAccessPreset, customName, setCustomName, customAuthHeader, setCustomAuthHeader, customAuthPrefix, setCustomAuthPrefix, customIcon, setCustomIcon, customBrandId, setCustomBrandId };
 }
 
 /** Where to get the key for a built-in service, and what to watch out for. */
@@ -702,7 +756,8 @@ function ServiceFields({draft, catalogue, catalogueMap, newNickname, setNewNickn
   draft: ReturnType<typeof useServiceDraft>; catalogue: ServiceDef[]; catalogueMap: Map<string, ServiceDef>;
   newNickname: string; setNewNickname: (value: string) => void; newHighRisk: boolean; setErr: (message: string) => void; prefix?: string;
 }) {
-  const { newService, setNewService, serviceMenu, serviceFilter, setServiceFilter, setAccessPreset, customName, setCustomName, customBaseUrl, setCustomBaseUrl, customAuthHeader, setCustomAuthHeader, customAuthPrefix, setCustomAuthPrefix, customIcon, setCustomIcon, customBrandId, setCustomBrandId } = draft;
+  const { newService, setNewService, serviceMenu, serviceFilter, setServiceFilter, setAccessPreset, customName, setCustomName, customAuthHeader, setCustomAuthHeader, customAuthPrefix, setCustomAuthPrefix, customIcon, setCustomIcon, customBrandId, setCustomBrandId } = draft;
+  const { baseUrl: customBaseUrl, changeUrl: setCustomBaseUrl } = draft.review;
   const serviceBrandMatches = useMemo(() => {
     const query = serviceFilter.trim().toLowerCase();
     return serviceBrands
@@ -844,6 +899,7 @@ function ServiceFields({draft, catalogue, catalogueMap, newNickname, setNewNickn
         </label>
       </section>
     )}
+    {newService === "__custom__" && <DestinationReview review={draft.review} />}
   </>;
 }
 
@@ -939,7 +995,7 @@ function CustomServiceEditor({
   onError: (msg: string) => void;
 }) {
   const [name, setName] = useState(initial?.name ?? "");
-  const [baseUrl, setBaseUrl] = useState(initial?.base_url ?? "");
+  const review = useServiceDestination(initial?.base_url);
   const [authHeader, setAuthHeader] = useState(initial?.auth_header ?? "Authorization");
   const [authPrefix, setAuthPrefix] = useState(initial?.auth_prefix ?? "Bearer ");
   const [iconDataUrl, setIconDataUrl] = useState(initial?.icon_data_url ?? "");
@@ -947,24 +1003,11 @@ function CustomServiceEditor({
   const [totpCode, setTotpCode] = useState("");
   const [saving, setSaving] = useState(false);
 
-  const oldOrigin = (() => {
-    if (!initial) return null;
-    try { return new URL(initial.base_url).origin; } catch { return null; }
-  })();
-  const nextOrigin = (() => {
-    try {
-      const parsed = new URL(baseUrl.trim());
-      return parsed.protocol === "https:" ? parsed.origin : null;
-    } catch { return null; }
-  })();
-  const originChanged = Boolean(initial && inUseCount > 0 && oldOrigin && nextOrigin && oldOrigin !== nextOrigin);
-  const endpointOrAuthChanged = Boolean(
-    initial &&
-      (baseUrl.trim().replace(/\/+$/, "") !== initial.base_url.trim().replace(/\/+$/, "") ||
-        (authHeader.trim() || "Authorization") !== (initial.auth_header ?? "Authorization") ||
-        authPrefix !== (initial.auth_prefix ?? "")),
-  );
-  const needsServiceStepUp = originChanged || endpointOrAuthChanged;
+  const needsServiceStepUp = Boolean(initial && (
+    review.changed ||
+    (authHeader.trim() || "Authorization") !== (initial.auth_header ?? "Authorization") ||
+    authPrefix !== (initial.auth_prefix ?? "")
+  ));
   const selectedBrand = brandId ? serviceBrands.find((b) => b.id === brandId) : undefined;
   const iconSourceLabel = iconDataUrl
     ? "Custom uploaded icon"
@@ -974,17 +1017,17 @@ function CustomServiceEditor({
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
+    if (!review.fields) return;
     setSaving(true);
     onError("");
     try {
       const payload = {
         name: name.trim(),
-        base_url: baseUrl.trim(),
+        ...review.fields,
         auth_header: authHeader.trim() || "Authorization",
         auth_prefix: authPrefix,
         icon_data_url: iconDataUrl || undefined,
         brand_id: brandId || undefined,
-        ...(originChanged ? { confirm_origin: nextOrigin } : {}),
         ...(needsServiceStepUp ? { totp_code: totpCode } : {}),
       };
       const res = await api<{ service: ServiceDef }>(
@@ -1014,7 +1057,7 @@ function CustomServiceEditor({
           <input required maxLength={48} value={name} onChange={(e) => setName(e.target.value)} placeholder="e.g. Acme Search" className="ui-input mt-1 w-full px-3 py-2 text-sm text-[#DAE3EE]" />
         </label>
         <label className="block text-xs text-[#A3ACB6]">API base URL
-          <input required type="url" value={baseUrl} onChange={(e) => setBaseUrl(e.target.value)} placeholder="https://api.example.com" className="ui-input mt-1 w-full px-3 py-2 text-sm font-mono text-[#DAE3EE]" />
+          <input required type="url" value={review.baseUrl} onChange={(e) => { review.changeUrl(e.target.value); setTotpCode(""); }} placeholder="https://api.example.com" className="ui-input mt-1 w-full px-3 py-2 text-sm font-mono text-[#DAE3EE]" />
         </label>
       </div>
       <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
@@ -1076,12 +1119,11 @@ function CustomServiceEditor({
           }}
         />
       </div>
+      <DestinationReview review={review} inUseCount={inUseCount} />
       {needsServiceStepUp && (
         <div className="rounded-lg border border-[#FFB95F]/40 bg-[#FFB95F]/10 p-3 space-y-2">
           <p className="text-xs text-[#FFB95F]">
-            {originChanged
-              ? <>Destination host will change from <span className="font-mono">{oldOrigin}</span> to <span className="font-mono">{nextOrigin}</span> for {inUseCount} active {inUseCount === 1 ? "key" : "keys"}. Enter your 6-digit authenticator code to confirm.</>
-              : "Changing a custom service base URL or authentication header requires a 6-digit authenticator code."}
+            Changing the destination or authentication settings requires a fresh 6-digit authenticator code.
           </p>
           <input
             aria-label="6-digit authenticator code to confirm service change"
@@ -1099,7 +1141,7 @@ function CustomServiceEditor({
         <button type="button" disabled={saving} onClick={onCancel} className="ui-btn-secondary px-3 py-2 text-xs disabled:opacity-50">
           Cancel
         </button>
-        <button type="submit" disabled={saving || (needsServiceStepUp && totpCode.length !== 6)} className="ui-btn-primary px-4 py-2 text-xs disabled:opacity-50">
+        <button type="submit" disabled={saving || !review.fields || (needsServiceStepUp && totpCode.length !== 6)} className="ui-btn-primary px-4 py-2 text-xs disabled:opacity-50">
           {saving ? "Saving…" : initial ? "Save changes" : "Add service"}
         </button>
       </div>
@@ -1329,6 +1371,7 @@ export default function App() {
   const [editDevMaxCalls, setEditDevMaxCalls] = useState<number | null | "keep">("keep");
   const [editDevPolicyPreset, setEditDevPolicyPreset] = useState<DevicePolicyPreset>("full");
   const [editDevDailyLimit, setEditDevDailyLimit] = useState<number | null | "keep">("keep");
+  const [editRepoOnly, setEditRepoOnly] = useState(false);
   const [editDevDailySpendUsd, setEditDevDailySpendUsd] = useState("");
   const [editDevSpendTotp, setEditDevSpendTotp] = useState("");
   const [editDevAllowedServices, setEditDevAllowedServices] = useState("");
@@ -1476,6 +1519,8 @@ export default function App() {
   const [sshTtlSeconds, setSshTtlSeconds] = useState<number | null>(86400);
   const [approveMaxCalls, setApproveMaxCalls] = useState<number | null>(null);
   const [approvePolicyPreset, setApprovePolicyPreset] = useState<DevicePolicyPreset>("developer");
+  const [approveRepoOnly, setApproveRepoOnly] = useState(false);
+  const [approveSpendUsd, setApproveSpendUsd] = useState("");
   const [approveDailyLimit, setApproveDailyLimit] = useState<number | null>(null);
   const [requestedSigner, setRequestedSigner] = useState<string | null>(null);
   const [approveAllowedServices, setApproveAllowedServices] = useState("");
@@ -1518,6 +1563,7 @@ export default function App() {
   const restoreInputRef = useRef<HTMLInputElement | null>(null);
   const [restorePass, setRestorePass] = useState("");
   const [restorePassVisible, setRestorePassVisible] = useState(false);
+  const [restoreUrls, setRestoreUrls] = useState<string[]>([]);
   const [restoreLegacy, setRestoreLegacy] = useState(false);
   const [restoreTotp, setRestoreTotp] = useState("");
   const [restoreBusy, setRestoreBusy] = useState(false);
@@ -1747,6 +1793,7 @@ export default function App() {
     setRestorePass("");
     setRestoreTotp("");
     setRestoreLegacy(false);
+    setRestoreUrls([]);
     setCurrPw("");
     setNewPw("");
     setChangePwTotp("");
@@ -2710,14 +2757,13 @@ export default function App() {
   const editNeedsRepo = editService === "__custom__" || catalogueMap.get(editService)?.non_inheritable || (editNeedsScopedWrites && editDraft.accessPreset === "full");
   const invalidEditScope = editNeedsRepo && !moveScopeRepoId && moveScopeOrgVisibility === "all";
 
-  function getSecretEditStepUp(secret: SecretMeta, resolvedServiceId?: string) {
+  function getSecretEditStepUp(secret: SecretMeta) {
     const oldOrigin = (() => {
       const u = catalogueMap.get(secret.service)?.base_url;
       try { return u ? new URL(u).origin : null; } catch { return null; }
     })();
     const newOrigin = (() => {
-      const svcKey = resolvedServiceId ?? editService;
-      const u = svcKey === "__custom__" ? editDraft.customBaseUrl : catalogueMap.get(svcKey)?.base_url;
+      const u = editService === "__custom__" ? editDraft.review.destination : catalogueMap.get(editService)?.base_url;
       try { return u ? new URL(u).origin : null; } catch { return null; }
     })();
     const originChanged = Boolean(oldOrigin && newOrigin && oldOrigin !== newOrigin);
@@ -2746,25 +2792,27 @@ export default function App() {
       (!moveScopeRepoId && moveScopeSelectedOrgIds.some((id) => !oldOrgIds.includes(id)));
     const addedRepos = !moveScopeRepoId && moveScopeSelectedRepoIds.some((id) => !oldSelectedRepoIds.includes(id));
     const keyReplaced = replacementValue.length > 0;
-    const needsStepUp = originChanged || accessExpanded || rateWidened || highRiskLowered || scopeChanged || newAccountGrant || addedRepos || keyReplaced;
-    return { oldOrigin, newOrigin, originChanged, accessExpanded, rateWidened, highRiskLowered, scopeChanged, newAccountGrant, addedRepos, keyReplaced, effOrgVis, needsStepUp };
+    const legacy = secret.service === editService + "-rw" && editDraft.accessPreset === "full";
+    const serviceChanged = Boolean(editService && editService !== secret.service && !legacy);
+    const needsStepUp = serviceChanged || originChanged || accessExpanded || rateWidened || highRiskLowered || scopeChanged || newAccountGrant || addedRepos || keyReplaced;
+    return { oldOrigin, newOrigin, originChanged, serviceChanged, legacy, accessExpanded, rateWidened, highRiskLowered, scopeChanged, newAccountGrant, addedRepos, keyReplaced, effOrgVis, needsStepUp };
   }
 
   async function handleSaveSecretEdit(e: React.FormEvent, secret: SecretMeta) {
     e.preventDefault();
-    if (savingSecretEdit || !editService || invalidEditScope) return;
+    if (savingSecretEdit || !editDraft.canSaveService || invalidEditScope) return;
     setSavingSecretEdit(true);
     setErr("");
     try {
+      // The newly created service will only appear in the catalogue after a render.
+      const stepUp = getSecretEditStepUp(secret);
       const service = await editDraft.resolveService(item => setCatalogue(items => [...items, item]));
-      const legacy = secret.service === service + "-rw" && editDraft.accessPreset === "full";
       const accessChanged = editDraft.accessPreset !== savedAccess(secret);
-      const stepUp = getSecretEditStepUp(secret, service);
 
       await api(`/api/secrets/${encodeURIComponent(secret.id)}`, {
         method: "PATCH",
         body: JSON.stringify({
-          ...(!legacy && (service !== secret.service || accessChanged) ? {
+          ...(!stepUp.legacy && (stepUp.serviceChanged || accessChanged) ? {
             service, access_preset: editDraft.accessPreset,
           } : {}),
           expected_version: secret.version,
@@ -3174,6 +3222,8 @@ export default function App() {
         setShowAllScopesOpt(false);
         setApprovePolicyPreset("developer");
         setApproveDailyLimit(null);
+        setApproveSpendUsd("");
+        setApproveRepoOnly(false);
         setRequestedSigner(res.request.signing_key_name ?? null);
         setApproveAllowedServices(res.request.signing_key_id ?? "");
       }
@@ -3242,6 +3292,8 @@ export default function App() {
             max_calls: approveMaxCalls,
             policy_preset: approvePolicyPreset,
             daily_call_limit: approveDailyLimit,
+            github_repo_only: approveRepoOnly,
+            daily_spend_limit_micro_usd: approveSpendUsd === "" ? null : Math.round(Number(approveSpendUsd) * 1_000_000),
             allowed_services: parseAllowedServicesInput(approveAllowedServices),
             totp_code: approveTotp,
           };
@@ -3265,6 +3317,8 @@ export default function App() {
       setApproveMaxCalls(null);
       setApprovePolicyPreset("developer");
       setApproveDailyLimit(null);
+      setApproveSpendUsd("");
+      setApproveRepoOnly(false);
       setApproveAllowedServices("");
       clearCodeQueryParam();
       await loadAll();
@@ -3309,6 +3363,7 @@ export default function App() {
 
   function clearRestoreFile() {
     setRestoreLegacy(false);
+    setRestoreUrls([]);
     setRestoreFileName("");
     setRestoreFileSize(0);
     setRestoreBundle(null);
@@ -3335,6 +3390,7 @@ export default function App() {
         throw new Error("That file does not look like a NoOops backup (.nps).");
       }
       setRestoreLegacy(false);
+      setRestoreUrls([]);
       setRestoreFileName(file.name);
       setRestoreFileSize(file.size);
       setRestoreBundle(parsed);
@@ -3344,7 +3400,7 @@ export default function App() {
     }
   }
 
-  async function handleRestoreBackup(e: React.FormEvent) {
+  async function handleRestoreBackup(e: React.FormEvent<HTMLFormElement>) {
     e.preventDefault();
     if (!restoreBundle) {
       setErr("Choose a .nps or .nooops-backup file first.");
@@ -3369,6 +3425,7 @@ export default function App() {
           totp_code: restoreTotp,
           bundle: restoreBundle,
           confirm_legacy_openface: restoreLegacy,
+          confirm_service_urls: new FormData(e.currentTarget).getAll("confirmedServiceUrl"),
         }),
       });
       clearRestoreFile();
@@ -3387,6 +3444,7 @@ export default function App() {
       setPrivacyMsg(`Backup restored: ${parts.join(", ")} imported into your vault.`);
     } catch (e) {
       setRestoreTotp("");
+      if (e instanceof ApiError && e.serviceUrls) setRestoreUrls(e.serviceUrls);
       setErr(e instanceof Error ? e.message : "Backup restore failed");
     } finally {
       setRestoreBusy(false);
@@ -5106,7 +5164,7 @@ export default function App() {
               >
                 Cancel
               </button>
-              <button disabled={savingSecret || !newService || !selectedOrgId || (newShareAcrossRepos && newShareRepoIds.length === 0) || (!newShareAcrossRepos && newRequiresRepoScope && !selectedRepoId)} className="disabled:opacity-50 px-4 py-1.5 rounded-lg bg-[#22C55E] hover:bg-[#4BE277] text-[#002B10] text-xs font-semibold">
+              <button disabled={savingSecret || !addDraft.canSaveService || !selectedOrgId || (newShareAcrossRepos && newShareRepoIds.length === 0) || (!newShareAcrossRepos && newRequiresRepoScope && !selectedRepoId)} className="disabled:opacity-50 px-4 py-1.5 rounded-lg bg-[#22C55E] hover:bg-[#4BE277] text-[#002B10] text-xs font-semibold">
                 {savingSecret ? "Saving…" : "Save encrypted"}
               </button>
             </div>
@@ -5342,6 +5400,8 @@ export default function App() {
                                       <p className="text-xs text-[#FFB95F]">
                                         {editStepUp.originChanged
                                           ? <>Destination host will change from <span className="font-mono">{editStepUp.oldOrigin}</span> to <span className="font-mono">{editStepUp.newOrigin}</span>. </>
+                                          : editStepUp.serviceChanged
+                                            ? <>Changing the service that receives this key requires confirmation. </>
                                           : editStepUp.keyReplaced && !editStepUp.accessExpanded && !editStepUp.rateWidened && !editStepUp.highRiskLowered && !editStepUp.scopeChanged && !editStepUp.newAccountGrant && !editStepUp.addedRepos
                                             ? <>Replacing a stored API key requires 2FA confirmation. </>
                                             : <>This change widens key access, replaces the key, or relaxes safety limits. </>}
@@ -5383,7 +5443,7 @@ export default function App() {
                                       }
                                     }}
                                     actions={
-                                  <div className="flex justify-end gap-2"><button type="button" onClick={() => { setEditingSecretId(null); setReplacementValue(""); setEditTotp(""); }} className="rounded-lg border border-[#29313A] px-3 py-2 text-xs text-[#A3ACB6] hover:text-[#DAE3EE]">Cancel</button><button type="submit" disabled={savingSecretEdit || !editService || invalidEditScope || (editStepUp.needsStepUp && editTotp.length !== 6) || (!moveScopeShareOpen && !moveScopeRepoId && moveScopeOrgVisibility === "selected" && destinationChanged) || (editNeedsRepo && !moveScopeRepoId && moveScopeSelectedRepoIds.length === 0 && moveScopeSelectedOrgIds.length === 0) || (moveScopeShareOpen && moveScopeSelectedRepoIds.length === 0 && moveScopeSelectedOrgIds.length === 0)} className="rounded-lg bg-[#22C55E] px-4 py-2 text-xs font-semibold text-[#002B10] hover:bg-[#4BE277] disabled:opacity-50">{savingSecretEdit ? "Saving…" : moveScopeShareOpen ? `Save ${moveScopeSelectedOrgIds.length + moveScopeSelectedRepoIds.length} assignments` : destinationChanged ? "Move & save" : "Save changes"}</button></div>
+                                  <div className="flex justify-end gap-2"><button type="button" onClick={() => { setEditingSecretId(null); setReplacementValue(""); setEditTotp(""); }} className="rounded-lg border border-[#29313A] px-3 py-2 text-xs text-[#A3ACB6] hover:text-[#DAE3EE]">Cancel</button><button type="submit" disabled={savingSecretEdit || !editDraft.canSaveService || invalidEditScope || (editStepUp.needsStepUp && editTotp.length !== 6) || (!moveScopeShareOpen && !moveScopeRepoId && moveScopeOrgVisibility === "selected" && destinationChanged) || (editNeedsRepo && !moveScopeRepoId && moveScopeSelectedRepoIds.length === 0 && moveScopeSelectedOrgIds.length === 0) || (moveScopeShareOpen && moveScopeSelectedRepoIds.length === 0 && moveScopeSelectedOrgIds.length === 0)} className="rounded-lg bg-[#22C55E] px-4 py-2 text-xs font-semibold text-[#002B10] hover:bg-[#4BE277] disabled:opacity-50">{savingSecretEdit ? "Saving…" : moveScopeShareOpen ? `Save ${moveScopeSelectedOrgIds.length + moveScopeSelectedRepoIds.length} assignments` : destinationChanged ? "Move & save" : "Save changes"}</button></div>
                                     }>
                                     {!moveScopeShareOpen && (
                                   <div className="rounded-lg border border-[#29313A] bg-[#0B141C]/70">
@@ -6633,6 +6693,18 @@ export default function App() {
                     </button>
                   </div>
                 </div>
+                {restoreUrls.length > 0 && (
+                  <fieldset className="glass-well rounded-lg p-3 space-y-2 text-xs text-warn" key={JSON.stringify(restoreUrls)}>
+                    <legend>New service destinations</legend>
+                    <p>Each service will receive real credentials. Verify every URL and enter a fresh authenticator code.</p>
+                    {restoreUrls.map(url => (
+                      <label key={url} className="flex items-start gap-2">
+                        <input type="checkbox" name="confirmedServiceUrl" value={url} required />
+                        <span className="break-all">I trust <code>{url}</code></span>
+                      </label>
+                    ))}
+                  </fieldset>
+                )}
                 <label className="flex items-start gap-2 text-xs text-ink-secondary">
                   <input type="checkbox" checked={restoreLegacy} onChange={e => setRestoreLegacy(e.target.checked)} />
                   Confirm OpenFace compatibility for older witness keys. This restores their original v1 and v2 signatures.
@@ -7426,6 +7498,20 @@ export default function App() {
                   </div>
                 </section>
 
+                {!requestedSigner && (
+                  <section className="space-y-1.5">
+                    <label htmlFor="approveSpend" className="block text-sm font-semibold">Daily spend cap (USD, optional)</label>
+                    <input id="approveSpend" type="number" min="0" step="0.01" max="9007199254.74"
+                      inputMode="decimal" value={approveSpendUsd} onChange={(e) => setApproveSpendUsd(e.target.value)}
+                      placeholder="Leave empty for no cap" aria-describedby="approveSpendHint"
+                      className="ui-input w-full px-3 py-2 text-xs font-mono tabular-nums" />
+                    <p id="approveSpendHint" className="text-xs text-ink-secondary">
+                      Applies to metered proxy calls from the first request. Zero blocks them. Resets at midnight UTC.
+                      Actual charges can exceed estimates. Set provider limits too.
+                    </p>
+                  </section>
+                )}
+
                 <section className="space-y-1.5">
                   <label htmlFor="approveAllowedServices" className="block text-sm font-semibold">
                     {requestedSigner ? `OpenFace signing key (${requestedSigner})` : "Allowed services (optional)"}
@@ -7439,6 +7525,17 @@ export default function App() {
                     placeholder="e.g. openai, github (empty = all services)"
                     className="ui-input w-full px-3 py-2 text-xs font-mono"
                   />
+                </section>
+                {!requestedSigner && <GitHubRepoRestriction checked={approveRepoOnly} onChange={setApproveRepoOnly} />}
+                <section className="glass-well rounded-lg p-3 space-y-1 text-xs break-words" aria-label="Review device access">
+                  <h4 className="font-semibold">Review device access</h4>
+                  <p>{formatPolicyLabel(approvePolicyPreset)} · {grantedScopes.includes("*") ? "All scopes" : grantedScopes.join(", ") || "No scopes selected"}</p>
+                  <p>{parseAllowedServicesInput(approveAllowedServices)?.join(", ") ?? "All services"} · {approveMaxCalls ?? "Unlimited"} total calls · {approveDailyLimit ?? "Unlimited"} calls per day</p>
+                  {!requestedSigner && <>
+                    {approveRepoOnly && <p>GitHub REST paths restricted to the selected repository</p>}
+                    <p>{approveSpendUsd ? `$${approveSpendUsd} daily metered spend cap` : "No daily spend cap"}</p>
+                    <p className="text-warn">A project selects a key. Limit the key’s permissions at the provider too, especially which repositories it can access.</p>
+                  </>}
                 </section>
                 </>
                 )}
@@ -7743,9 +7840,10 @@ export default function App() {
                                         setEditDevMaxCalls("keep");
                                         setEditDevPolicyPreset(d.policy_preset ?? "full");
                                         setEditDevDailyLimit("keep");
+                                        setEditRepoOnly(d.github_repo_only === 1);
                                         setEditDevDailySpendUsd(
                                           d.daily_spend_limit_micro_usd != null
-                                            ? (d.daily_spend_limit_micro_usd / 1_000_000).toFixed(2)
+                                            ? String(d.daily_spend_limit_micro_usd / 1_000_000)
                                             : "",
                                         );
                                         setEditDevSpendTotp("");
@@ -7861,6 +7959,7 @@ export default function App() {
                                 editDevTtl === null || Math.floor(Date.now() / 1000) + editDevTtl >= d.expires_at - 5
                               );
                               const deviceNeedsTotp =
+                                (d.github_repo_only === 1 && !editRepoOnly) ||
                                 scopesWidened ||
                                 policyWeakened ||
                                 allowedServicesWidened ||
@@ -7895,12 +7994,14 @@ export default function App() {
                                           daily_call_limit?: number | null;
                                           daily_spend_limit_micro_usd?: number | null;
                                           totp_code?: string;
+                                          github_repo_only: boolean;
                                           allowed_services: string[] | null;
                                           reset_calls?: boolean;
                                         } = {
                                           name: editDevName.trim() || d.name,
                                           scopes: editDevScopes,
                                           policy_preset: editDevPolicyPreset,
+                                          github_repo_only: editRepoOnly,
                                           allowed_services: nextAllowedServices,
                                         };
                                         if (editDevTtl !== "keep") {
@@ -7945,7 +8046,7 @@ export default function App() {
                                         <span className="text-[#A3ACB6]">Daily limit: </span>
                                         <span className="font-mono text-[#DAE3EE] tabular-nums">
                                           {d.daily_call_limit
-                                            ? `${getTodayDailyCalls(d)}/${d.daily_call_limit} today`
+                                            ? `${Math.max(0, d.daily_call_limit - getTodayDailyCalls(d))} of ${d.daily_call_limit} left today`
                                             : `${getTodayDailyCalls(d)} today (Unlimited)`}
                                         </span>
                                       </div>
@@ -7953,7 +8054,7 @@ export default function App() {
                                         <span className="text-[#A3ACB6]">Daily spend (UTC): </span>
                                         <span className="font-mono text-[#DAE3EE] tabular-nums">
                                           {existingSpendCap !== null
-                                            ? `${formatUsdMicro(spendUsedMicro)} / ${formatUsdMicro(existingSpendCap)}`
+                                            ? `${formatUsdMicro(Math.max(0, existingSpendCap - spendUsedMicro))} of ${formatUsdMicro(existingSpendCap)} left`
                                             : `${formatUsdMicro(spendUsedMicro)} (no cap)`}
                                         </span>
                                       </div>
@@ -8096,7 +8197,8 @@ export default function App() {
                                             id={`editDevSpend-${d.id}`}
                                             type="number"
                                             min="0"
-                                            step="0.01"
+                                            step="0.000001"
+                                            max="9007199254.74"
                                             inputMode="decimal"
                                             value={editDevDailySpendUsd}
                                             onChange={(e) => setEditDevDailySpendUsd(e.target.value)}
@@ -8145,7 +8247,8 @@ export default function App() {
                                           />
                                         </div>
                                         <div>
-                                          <div className="block text-xs text-[#A3ACB6] mb-1.5">Granted Scopes</div>
+                                          <GitHubRepoRestriction checked={editRepoOnly} onChange={setEditRepoOnly} />
+                                          <div className="block text-xs text-[#A3ACB6] mt-3 mb-1.5">Granted Scopes</div>
                                           <div className="max-h-40 overflow-y-auto space-y-1 rounded-lg border border-[#29313A]/80 bg-[#060F16]/60 p-2">
                                           {Array.from(
                                             new Set([

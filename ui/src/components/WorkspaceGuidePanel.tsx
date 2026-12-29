@@ -259,13 +259,16 @@ export function WorkspaceGuidePanel({
                 label="1. Pair device & check token storage"
                 code={`nooops connect${urlFlag}\nnooops status`}
               />
+              <p className="text-xs text-warn">
+                Check token storage first. CLI v0.1.18 can export the full device token without asking when the session is outside nooopsd.
+              </p>
               <CopySnippet
                 label={`2. Route SDKs through ${scope}`}
-                code={`# macOS / Linux:\neval "$(nooops env --scope ${scope})"\n\n# Windows PowerShell:\nnooops env --scope ${scope} | Out-String | Invoke-Expression`}
+                code={`# Bash with nooopsd\nexports="$(nooops env --scope ${scope})" && eval "$exports" && unset exports`}
               />
               <p className="text-xs text-[#A3ACB6]">
                 <strong className="text-[#DAE3EE]">Protect your token:</strong>{" "}
-                <code>nooops env</code> shares the device token with apps started from this terminal. Only run trusted apps here. It points <code>OPENAI_BASE_URL</code>, <code>ANTHROPIC_BASE_URL</code>, <code>DEEPSEEK_BASE_URL</code>, <code>RESEND_BASE_URL</code>, and <code>ELEVENLABS_BASE_URL</code> at NoOops.
+                With a daemon session, <code>nooops env</code> exports a short-lived local token for one scope. In builds with export protection, other sessions require <code>--allow-device-token</code>. That flag exposes every device grant to programs inheriting the token, even with <code>--scope</code>. Prefer <code>nooops call</code> or MCP in shared environments. The SDK exports point <code>OPENAI_BASE_URL</code>, <code>ANTHROPIC_BASE_URL</code>, <code>DEEPSEEK_BASE_URL</code>, <code>RESEND_BASE_URL</code>, and <code>ELEVENLABS_BASE_URL</code> at NoOops.
               </p>
               <CopySnippet
                 label="3. Wire up MCP agents"

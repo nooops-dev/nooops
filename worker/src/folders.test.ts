@@ -112,7 +112,7 @@ it("still removes or flags what GitHub dropped, and can keep it as a folder", as
 
 it("holds a homelab service, which needs a folder or repository", async () => {
   const folder = (await call("POST", "/folders", { name: "homelab" })).body;
-  const made = await call("POST", "/services", { name: "Jellyfin", base_url: "https://jellyfin.example.com", auth_header: "Authorization", auth_prefix: "MediaBrowser Token=", brand_id: "brand-1002" });
+  const made = await call("POST", "/services", { name: "Jellyfin", confirm_base_url: "https://jellyfin.example.com", base_url: "https://jellyfin.example.com", auth_header: "Authorization", auth_prefix: "MediaBrowser Token=", brand_id: "brand-1002" });
   expect(made.status).toBe(201);
   await addKey(folder.org_id, folder.id, made.body.service.id);
   expect((await call("DELETE", "/repos/" + folder.id)).status).toBe(409);

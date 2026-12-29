@@ -332,7 +332,7 @@ describe("holding risky requests", () => {
     db.prepare(`INSERT INTO devices(id, name, token_hash, scopes_json, ip_created, last_ip, last_seen_at, created_at, owner_admin_id, max_calls)
       VALUES ('d', 'laptop', ?, '["team/project"]', '', '', 0, 0, 'a', 100)`).run(await sha256Hex(token));
     const kek = await importKek(key);
-    for (const service of ["github-rw", "resend", "custom-self"]) {
+    for (const service of ["github-rw", "resend", "custom-self", "openai"]) {
       const id = "k-" + service;
       const enc = await encryptWithAad(kek, credential, buildSecretAad({ secretId: id, orgId: "o", repoId: "r", service }));
       db.prepare(`INSERT INTO secrets(id, org_id, repo_id, service, ciphertext_b64, iv_b64, key_length, updated_at, rate_per_minute)
@@ -482,7 +482,7 @@ describe("holding risky requests", () => {
       const res = await admin("POST", "/services", { name: "Loop", base_url });
       expect(res.status, base_url).toBe(400);
     }
-    expect((await admin("POST", "/services", { name: "Fine", base_url: "https://api.example.com" })).status).toBe(201);
+    expect((await admin("POST", "/services", { name: "Fine", confirm_base_url: "https://api.example.com", base_url: "https://api.example.com" })).status).toBe(201);
   });
 
   it("blocks when anything in the approval path fails (S4)", async () => {
@@ -714,6 +714,27 @@ describe("holding risky requests", () => {
     );
     const pendingRows = db.prepare("SELECT id FROM approvals WHERE state = 'pending'").all();
     expect(pendingRows).toHaveLength(5);
+  });
+
+  it.each([
+    "UPDATE devices SET max_calls = 5",
+    "UPDATE devices SET daily_call_limit = 5",
+    "UPDATE devices SET daily_spend_limit_micro_usd = 0",
+    "INSERT INTO inference_budgets(secret_id, policy, enabled) VALUES ('k-openai', '{}', 1)",
+  ])("cancels held requests and refunds reservations when limits change: %s", async (change) => {
+    db.exec("UPDATE devices SET daily_spend_limit_micro_usd = 10000");
+    const held = call("POST", "/s/team/project/openai/v1/organization/admin_api_keys", "{}",
+      { APPROVAL_HOLD_MS: "3000", APPROVAL_POLL_MS: "10" });
+    await vi.waitFor(() => expect(approvals()).toHaveLength(1));
+    const counters = () => db.prepare(
+      "SELECT calls_used, daily_calls_used, daily_spend_used_micro_usd FROM devices WHERE id = 'd'",
+    ).get();
+    expect(counters()).toMatchObject({ calls_used: 1, daily_calls_used: 1, daily_spend_used_micro_usd: 100 });
+    db.exec(change);
+    expect((await admin("POST", `/approvals/${approvals()[0]!.id}/approve`, { totp_code: "123456" })).status).toBe(200);
+    await blocked(await held, "approval_denied");
+    expect(upstream).not.toHaveBeenCalled();
+    expect(counters()).toMatchObject({ calls_used: 0, daily_calls_used: 0, daily_spend_used_micro_usd: 0 });
   });
 
   it("never burns a single-use approved request on a rate-limit block, and re-verifies device & secret state after an approval hold (M10)", async () => {

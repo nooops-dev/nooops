@@ -125,6 +125,59 @@ afterEach(() => {
 });
 
 describe("device policies and daily limits", () => {
+  it("preserves concurrent usage and refuses stale policy edits", async () => {
+    const patchDuring = (change: string) => {
+      const env = makeEnv();
+      const prepare = env.DB.prepare.bind(env.DB);
+      env.DB.prepare = (sql: string) => {
+        if (sql.includes("RETURNING calls_used")) db.exec(change);
+        return prepare(sql);
+      };
+      return app.request("/api/devices/d1", {
+        method: "PATCH", headers: { "content-type": "application/json" },
+        body: JSON.stringify({ name: "updated" }),
+      }, env);
+    };
+    const usage = await patchDuring("UPDATE devices SET calls_used = 7, daily_calls_used = 3");
+    expect(usage.status).toBe(200);
+    expect(await usage.json()).toMatchObject({ calls_used: 7, daily_calls_used: 3 });
+    const conflict = await patchDuring("UPDATE devices SET daily_spend_limit_micro_usd = 0, github_repo_only = 1");
+    expect(conflict.status).toBe(409);
+    expect(db.prepare("SELECT daily_spend_limit_micro_usd, github_repo_only FROM devices").get())
+      .toMatchObject({ daily_spend_limit_micro_usd: 0, github_repo_only: 1 });
+  });
+
+  it.each(["github", "github-rw"])("limits %s REST paths to the selected repository", async (service) => {
+    const secretId = "repo-test";
+    const enc = await encryptWithAad(await importKek(keyB64), "synthetic-key",
+      buildSecretAad({ secretId, orgId: "o", repoId: "r", service }));
+    db.prepare(
+      `INSERT INTO secrets(id, org_id, repo_id, service, ciphertext_b64, iv_b64, key_length, updated_at, rate_per_minute)
+       VALUES (?, 'o', 'r', ?, ?, ?, 13, 0, 100)`,
+    ).run(secretId, service, enc.ciphertextB64, enc.ivB64);
+    const patch = (body: unknown) => app.request("/api/devices/d1", {
+      method: "PATCH", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
+    }, makeEnv());
+    expect((await patch({ github_repo_only: "false" })).status).toBe(400);
+    expect((await patch({ github_repo_only: true })).status).toBe(200);
+    expect((await patch({ github_repo_only: false })).status).toBe(400);
+    expect((await patch({ name: "review" })).status).toBe(200);
+    for (const path of ["/repos/team/project-two", "/repos/other/project", "/user", "/graphql", "/repos/team"]) {
+      const result = await proxyCall("GET", service, path);
+      expect(result.status).toBe(403);
+      expect(result.headers.get("x-nooops-blocked")).toBe("policy_blocked");
+    }
+    expect(upstream).not.toHaveBeenCalled();
+    expect(db.prepare("SELECT calls_used FROM devices WHERE id = 'd1'").get()).toMatchObject({ calls_used: 0 });
+    expect((await proxyCall("GET", service, "/repos/Team/Project/issues?page=1")).status).toBe(200);
+    expect((await proxyCall("GET", "resend")).status).toBe(200);
+    expect((await patch({ reset_calls: "true" })).status).toBe(400);
+    expect(db.prepare("SELECT calls_used FROM devices WHERE id = 'd1'").get()).toMatchObject({ calls_used: 2 });
+    const totp_code = await generateTotpAtStep(fromBase32(totpSecret), Math.floor(Date.now() / 30000));
+    expect((await patch({ github_repo_only: false, totp_code })).status).toBe(200);
+    expect((await proxyCall("GET", service, "/user")).status).toBe(200);
+  });
+
   it("enforces read-only policy preset (allows GET/HEAD/OPTIONS, blocks mutations with 403)", async () => {
     db.exec("UPDATE devices SET policy_preset = 'read-only' WHERE id = 'd1'");
 
@@ -325,7 +378,20 @@ describe("device policies and daily limits", () => {
     );
     expect(badDaily.status).toBe(400);
 
-    // 3. Approve with policy_preset, allowed_services, and daily_call_limit
+    for (const invalid of [-1, 0.5, "0", Number.MAX_SAFE_INTEGER + 1]) {
+      const response = await app.request("/api/device/approve", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          user_code: started.user_code, scopes: ["team/project"], totp_code: totpCode,
+          daily_spend_limit_micro_usd: invalid,
+        }),
+      }, env);
+      expect(response.status).toBe(400);
+      expect(await response.text()).toContain("daily_spend_limit_micro_usd");
+    }
+
+    // 3. A zero spend cap must apply before the device can make its first call.
     const approveRes = await app.request(
       "/api/device/approve",
       {
@@ -338,6 +404,8 @@ describe("device policies and daily limits", () => {
           policy_preset: "developer",
           allowed_services: ["OpenAI", "github"],
           daily_call_limit: 25,
+          daily_spend_limit_micro_usd: 0,
+          github_repo_only: true,
           totp_code: totpCode,
         }),
       },
@@ -361,8 +429,15 @@ describe("device policies and daily limits", () => {
       env,
     );
     expect(pollRes.status).toBe(200);
-    const polled = (await pollRes.json()) as { status: string; device_id: string };
+    const polled = (await pollRes.json()) as { status: string; device_id: string; device_token: string };
     expect(polled.status).toBe("approved");
+
+    const first = await app.request("/s/team/project/openai/v1/models", {
+      headers: { authorization: "Bearer " + polled.device_token },
+    }, env);
+    expect(first.status).toBe(429);
+    expect(first.headers.get("x-nooops-blocked")).toBe("spend_cap_reached");
+    expect(upstream).not.toHaveBeenCalled();
 
     // 5. GET /api/devices returns all policy and metadata columns
     const listRes = await app.request("/api/devices", { method: "GET" }, env);
@@ -375,6 +450,8 @@ describe("device policies and daily limits", () => {
       policy_preset: "developer",
       allowed_services_json: '["openai","github"]',
       daily_call_limit: 25,
+      daily_spend_limit_micro_usd: 0,
+      github_repo_only: 1,
       daily_calls_used: 0,
       daily_calls_day: null,
       storage_backend: "keychain",

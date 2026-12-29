@@ -370,7 +370,7 @@ async function handleProxy(
   const device = await c.env.DB.prepare(
     `SELECT id, owner_admin_id, scopes_json, expires_at, revoked_at, max_calls, calls_used,
             policy_preset, allowed_services_json, daily_call_limit, daily_calls_used, daily_calls_day,
-            daily_spend_limit_micro_usd, daily_spend_used_micro_usd, daily_spend_day
+            github_repo_only, daily_spend_limit_micro_usd, daily_spend_used_micro_usd, daily_spend_day
      FROM devices WHERE token_hash = ? ${notSuspended("owner_admin_id")}`,
   )
     .bind(tokenHash)
@@ -387,6 +387,7 @@ async function handleProxy(
       daily_call_limit: number | null;
       daily_calls_used: number;
       daily_calls_day: string | null;
+      github_repo_only: number;
       daily_spend_limit_micro_usd: number | null;
       daily_spend_used_micro_usd: number;
       daily_spend_day: string | null;
@@ -503,7 +504,7 @@ async function handleProxy(
   )
     .bind(nowSec, ip, todayUtc, todayUtc, device.id, todayUtc)
     .run();
-  if ((capRes.meta?.changes ?? 0) === 0 && (device.max_calls !== null || device.daily_call_limit !== null)) {
+  if ((capRes.meta?.changes ?? 0) === 0) {
     const latest = await c.env.DB.prepare(
       "SELECT max_calls, calls_used, daily_call_limit, daily_calls_used, daily_calls_day FROM devices WHERE id = ?",
     )
@@ -682,6 +683,25 @@ async function handleProxy(
       "path_not_allowed",
       `Blocked by NoOops: ${err instanceof Error ? err.message : "invalid upstream path"}. Do not retry with altered paths.`,
     );
+  }
+
+  // Match the final URL, including custom services pinned to the GitHub API.
+  // This is a REST path filter. Provider permissions still govern request bodies.
+  const outsideGitHubRepo = (): boolean => {
+    if (pinnedUrl.hostname.toLowerCase().replace(/\.$/, "") !== "api.github.com") return false;
+    const [, route, owner, repo] = pinnedUrl.pathname.split("/");
+    return route !== "repos" || owner?.toLowerCase() !== target.org.toLowerCase() ||
+      repo?.toLowerCase() !== target.repo.toLowerCase();
+  };
+  if (device.github_repo_only && outsideGitHubRepo()) {
+    await refundCall();
+    await recordAudit({
+      db: c.env.DB, ownerAdminId: device.owner_admin_id, actorType: "device", actorId: device.id,
+      ip, scope: scopeLabel, service: service.id, method, path: upstreamRestPathAndQuery,
+      status: 403, durationMs: Date.now() - started, outcome: "policy_blocked",
+    });
+    return proxyBlockResponse(403, "policy_blocked",
+      "This device can only use GitHub REST paths under /repos/{owner}/{repo} matching the selected scope.");
   }
 
   const ownerAdminId = device.owner_admin_id;
@@ -1116,7 +1136,8 @@ async function handleProxy(
       const postHoldNowSec = Math.floor(Date.now() / 1000);
       const freshDevice = await c.env.DB.prepare(
         `SELECT d.id, d.owner_admin_id, d.scopes_json, d.expires_at, d.revoked_at, d.quiet_deny_until,
-                d.policy_preset, d.allowed_services_json, a.suspended_at AS owner_suspended_at
+                d.policy_preset, d.allowed_services_json, d.max_calls, d.daily_call_limit,
+                d.github_repo_only, d.daily_spend_limit_micro_usd, a.suspended_at AS owner_suspended_at
          FROM devices d
          LEFT JOIN admins a ON a.id = d.owner_admin_id
          WHERE d.id = ?`,
@@ -1131,6 +1152,10 @@ async function handleProxy(
           quiet_deny_until: number | null;
           policy_preset: DevicePolicyPreset;
           allowed_services_json: string | null;
+          max_calls: number | null;
+          daily_call_limit: number | null;
+          github_repo_only: number;
+          daily_spend_limit_micro_usd: number | null;
           owner_suspended_at: number | null;
         }>();
 
@@ -1161,6 +1186,26 @@ async function handleProxy(
           "device_inactive",
           "Blocked by NoOops: this device token was revoked or expired while waiting for approval.",
         );
+      }
+
+      // Preflight reserved capacity under the original limits. A human approval
+      // must not carry that reservation across a newly imposed or tighter cap.
+      const tightened = (before: number | null, after: number | null) =>
+        after !== null && (before === null || after < before);
+      if (
+        (freshDevice.github_repo_only && outsideGitHubRepo()) ||
+        tightened(device.max_calls, freshDevice.max_calls) ||
+        tightened(device.daily_call_limit, freshDevice.daily_call_limit) ||
+        (meteredServiceKey !== null && tightened(device.daily_spend_limit_micro_usd, freshDevice.daily_spend_limit_micro_usd))
+      ) {
+        await refundAllPreFlight();
+        await recordAudit({
+          db: c.env.DB, ownerAdminId, actorType: "device", actorId: device.id, ip,
+          scope: scopeLabel, service: service.id, method, path: upstreamRestPathAndQuery,
+          status: 403, durationMs: Date.now() - started, outcome: "approval_denied",
+        });
+        return approvalBlockResponse("approval_denied", consumedApprovalId, null,
+          "device limits tightened while waiting for approval");
       }
 
       if (freshDevice.quiet_deny_until !== null && freshDevice.quiet_deny_until > postHoldNowSec) {
@@ -1251,7 +1296,10 @@ async function handleProxy(
           );
         }
         const freshServiceDef = JSON.parse(freshCustom.config_json) as ServiceDef;
-        if (freshServiceDef.base_url !== service.base_url) {
+        if (freshServiceDef.base_url !== service.base_url ||
+            freshServiceDef.auth_in !== service.auth_in ||
+            freshServiceDef.auth_header !== service.auth_header ||
+            freshServiceDef.auth_prefix !== service.auth_prefix) {
           await refundAllPreFlight();
           return approvalBlockResponse(
             "approval_denied",
@@ -1295,6 +1343,7 @@ async function handleProxy(
       if (
         !freshWinning ||
         freshWinning.id !== winning.id ||
+        freshWinning.budget !== winning.budget ||
         (freshWinning.version ?? 1) !== (winning.version ?? 1)
       ) {
         await refundAllPreFlight();
@@ -1316,7 +1365,7 @@ async function handleProxy(
           "approval_denied",
           consumedApprovalId,
           null,
-          "target key changed or rotated while waiting for approval; retry to request approval for the current key",
+          "target key or budget changed while waiting for approval; retry to request approval for the current key",
         );
       }
 

@@ -134,7 +134,23 @@ describe("DELETE /services/:id", () => {
 });
 
 describe("PATCH /services/:id", () => {
-  it("updates name, icon, brand_id, and same-origin URL/headers without TOTP even when keys use the service", async () => {
+  it.each([undefined, "https://api.acme.example", "https://api.acme.example/v1"])(
+    "rejects stale or missing path confirmation (%s) even with valid TOTP", async (confirm_base_url) => {
+      const mock = createMockEnv({ inUseCount: 1 });
+      const res = await adminRoutes.request("/services/custom-svc-1", {
+        method: "PATCH",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          name: "Acme", base_url: "https://api.acme.example/v2",
+          confirm_base_url, totp_code: "123456",
+        }),
+      }, mock.env as never);
+      expect(res.status).toBe(400);
+      expect(mock.updated).toHaveLength(0);
+    },
+  );
+
+  it("allows a confirmed path and header change with TOTP", async () => {
     const mock = createMockEnv({ customOwner: "owner-1", inUseCount: 3 });
     const res = await adminRoutes.request(
       "/services/custom-svc-1",
@@ -144,6 +160,7 @@ describe("PATCH /services/:id", () => {
         body: JSON.stringify({
           name: "Acme V2",
           base_url: "https://api.acme.example/v2",
+          confirm_base_url: "https://api.acme.example/v2",
           auth_header: "Authorization",
           auth_prefix: "Bearer ",
           brand_id: "brand-0042",
@@ -163,7 +180,7 @@ describe("PATCH /services/:id", () => {
     expect(mock.audits).toHaveLength(1);
   });
 
-  it("requires TOTP for base_url/auth changes even when unused, and requires confirm_origin + TOTP when active secrets exist", async () => {
+  it("requires the exact destination and TOTP even for an unused service", async () => {
     const unusedMock = createMockEnv({ customOwner: "owner-1", inUseCount: 0 });
     const unusedNoTotpRes = await adminRoutes.request(
       "/services/custom-svc-1",
@@ -173,6 +190,7 @@ describe("PATCH /services/:id", () => {
         body: JSON.stringify({
           name: "New Host",
           base_url: "https://new.acme.example",
+          confirm_base_url: "https://new.acme.example",
           auth_header: "Authorization",
           auth_prefix: "Bearer ",
         }),
@@ -189,6 +207,7 @@ describe("PATCH /services/:id", () => {
         body: JSON.stringify({
           name: "New Host",
           base_url: "https://new.acme.example",
+          confirm_base_url: "https://new.acme.example",
           auth_header: "Authorization",
           auth_prefix: "Bearer ",
           totp_code: "123456",
@@ -221,7 +240,7 @@ describe("PATCH /services/:id", () => {
         body: JSON.stringify({
           name: "Hijack",
           base_url: "https://other.acme.example",
-          confirm_origin: "https://other.acme.example",
+          confirm_base_url: "https://other.acme.example",
           totp_code: "999999",
         }),
       },
@@ -238,7 +257,7 @@ describe("PATCH /services/:id", () => {
         body: JSON.stringify({
           name: "Migrated Acme",
           base_url: "https://other.acme.example",
-          confirm_origin: "https://other.acme.example",
+          confirm_base_url: "https://other.acme.example",
           totp_code: "123456",
         }),
       },
