@@ -474,6 +474,7 @@ export async function restoreSigningKeys(
   adminId: string,
   raw: unknown,
   place: (item: BackupSigningKey) => { orgId: string; repoId: string | null; envId: string | null } | null,
+  confirmLegacyOpenFace = false,
 ): Promise<D1PreparedStatement[] | string> {
   if (raw === undefined) return [];
   const invalid = "Backup contains an invalid signing key";
@@ -507,7 +508,16 @@ export async function restoreSigningKeys(
     if (!name) return invalid;
     const rate = parseRatePerMinute(item.rate_per_minute, 60);
     if (rate === null) return invalid;
-    const rawCfg = item.config !== undefined ? item.config : typeof item.config_json === "string" ? safeParseConfig(item.config_json) : {};
+    let rawCfg = item.config !== undefined ? item.config : typeof item.config_json === "string" ? safeParseConfig(item.config_json) : {};
+    // Pre-0.1.17 keys always returned both signatures. Never infer consent for a new key.
+    if (item.preset === "openface-witness" && rawCfg && typeof rawCfg === "object") {
+      if (rawCfg.allow_legacy_v1 === undefined) {
+        if (!confirmLegacyOpenFace) {
+          return "This backup contains older OpenFace keys. Confirm OpenFace compatibility and enter a fresh authenticator code to restore both signatures.";
+        }
+        rawCfg = { ...rawCfg, allow_legacy_v1: true };
+      } else if (typeof rawCfg.allow_legacy_v1 !== "boolean") return invalid;
+    }
     const cfg = parseConfig(item.preset, rawCfg);
     if (!cfg.ok) return invalid;
     const imported = await importEd25519KeyMaterial(item.seed_hex);
@@ -1074,7 +1084,7 @@ signRoutes.post("/:id", async (c) => {
     !device ||
     !device.owner_admin_id ||
     device.revoked_at !== null ||
-    (device.expires_at !== null && device.expires_at < nowSec)
+    (device.expires_at !== null && device.expires_at <= nowSec)
   ) {
     await recordAudit({
       db: c.env.DB,
@@ -1319,15 +1329,28 @@ signRoutes.post("/:id", async (c) => {
     return c.json({ error: isTotal ? "call_cap_reached" : "daily_cap_reached" }, 429);
   }
 
+  const refundCall = () => c.env.DB.prepare(
+    `UPDATE devices
+     SET calls_used = MAX(calls_used - 1, 0),
+         daily_calls_used = CASE WHEN daily_calls_day = ? THEN MAX(daily_calls_used - 1, 0) ELSE daily_calls_used END
+     WHERE id = ? AND token_hash = ?`,
+  ).bind(todayUtc, device.id, tokenHash).run().catch(() => undefined);
+
+  // Bind delayed approvals and retries to the same key generation and device grant.
+  const grant = [
+    device.scopes_json, device.allowed_services_json, device.policy_preset,
+    device.expires_at, device.max_calls, device.daily_call_limit,
+  ] as const;
   // Optional human approval hold: triggers when the key has require_approval=true or matches a custom approval rule.
   let consumedApprovalId: string | null = null;
   const disabledRules = await loadDisabledRules(c.env.DB, device.owner_admin_id);
-  if (!disabledRules.has(MASTER_RULE_ID)) {
+  // A key's explicit approval requirement is independent of the general rule switch.
+  if (cfg.require_approval === true || !disabledRules.has(MASTER_RULE_ID)) {
     const reqUrl = new URL(c.req.url);
     const bodyBytesForGate = te.encode(JSON.stringify(payload));
-    const customRules = await loadCustomApprovalRules(c.env.DB, device.owner_admin_id);
+    const customRules = cfg.require_approval ? [] : await loadCustomApprovalRules(c.env.DB, device.owner_admin_id);
     const match = cfg.require_approval === true
-      ? { ruleIds: ["signing.key_policy"], summary: `Sign with ${row.name}`, severity: "high" as const }
+      ? { ruleIds: ["signing.key_policy"], summary: `Sign with ${row.name}`, severity: "critical" as const }
       : evaluateRiskRules("POST", reqUrl, bodyBytesForGate, disabledRules, {
           service: row.preset,
           customRules,
@@ -1353,6 +1376,8 @@ signRoutes.post("/:id", async (c) => {
         method: "POST",
         url: reqUrl,
         auditPath: `/api/sign/${keyId}`,
+        secretId: await sha256Hex(JSON.stringify([row.id, row.public_key_hex, match.severity, ...grant])),
+        secretVersion: row.version,
         body: bodyBytesForGate,
         headers: c.req.raw.headers,
         contentType: c.req.header("content-type"),
@@ -1363,25 +1388,61 @@ signRoutes.post("/:id", async (c) => {
         notify: (approval) => notifyApprover(c.env, device.owner_admin_id!, approval, ip),
       });
       if (!gate.forward) {
-        await c.env.DB.prepare(
-          `UPDATE devices
-           SET calls_used = MAX(calls_used - 1, 0),
-               daily_calls_used = CASE WHEN daily_calls_day = ? THEN MAX(daily_calls_used - 1, 0) ELSE daily_calls_used END
-           WHERE id = ?`,
-        ).bind(todayUtc, device.id).run().catch(() => undefined);
+        await refundCall();
         return gate.response;
       }
       consumedApprovalId = gate.approvalId;
     }
   }
 
+  // Compare the exact grant, including NULLs. Check before opening the key after
+  // a wait and again atomically with recording success before returning any signature.
+  const stillAuthorized = `id = ? AND version = ? AND enabled = 1 AND public_key_hex = ?
+    AND EXISTS (
+      SELECT 1 FROM devices d JOIN orgs o ON o.owner_admin_id = d.owner_admin_id
+      LEFT JOIN repos r ON r.id = signing_keys.repo_id
+      LEFT JOIN environments e ON e.id = signing_keys.env_id
+      WHERE o.id = signing_keys.org_id AND o.slug = ? AND r.name IS ? AND e.name IS ?
+        AND d.id = ? AND d.token_hash = ? AND d.owner_admin_id = ? ${notSuspended("d.owner_admin_id")}
+        AND d.revoked_at IS NULL AND (d.expires_at IS NULL OR d.expires_at > ?)
+        AND (d.quiet_deny_until IS NULL OR d.quiet_deny_until <= ?)
+        AND d.scopes_json = ? AND d.allowed_services_json IS ? AND d.policy_preset = ?
+        AND d.expires_at IS ? AND d.max_calls IS ? AND d.daily_call_limit IS ?
+    )`;
+  const params = (at: number) => [
+    row.id, row.version, row.public_key_hex, row.org_slug, row.repo_name, row.env_name,
+    device.id, tokenHash, device.owner_admin_id, at, at, ...grant,
+  ];
+  const cancelSigning = async () => {
+    await refundCall();
+    await recordAudit({
+      db: c.env.DB, ownerAdminId: device.owner_admin_id, actorType: "device", actorId: device.id,
+      ip, scope: scopeLabel, service: row.preset, method: "POST", path: `/api/sign/${keyId}`,
+      status: 403, durationMs: Date.now() - started, outcome: "policy_blocked",
+    });
+    return c.json({ error: "signing_authorization_changed" }, 403);
+  };
+  if (consumedApprovalId) {
+    const allowed = await c.env.DB.prepare(`SELECT 1 FROM signing_keys WHERE ${stillAuthorized}`)
+      .bind(...params(nowSecs())).first();
+    if (!allowed) return cancelSigning();
+  }
+
   const { dek } = await getOrCreateAdminDek(c.env.DB, c.env, device.owner_admin_id);
   const seedHex = await decryptSigningSeed(dek, device.owner_admin_id, row);
+
+  const signingTime = nowSecs();
+  const recordSignature = async () => {
+    const result = await c.env.DB.prepare(
+      `UPDATE signing_keys SET last_signed_at = ?, sign_count = sign_count + 1 WHERE ${stillAuthorized}`,
+    ).bind(signingTime, ...params(nowSecs())).run();
+    return result.meta?.changes === 1;
+  };
 
   if (row.preset === "openface-witness") {
     const witnessId = cfg.witness_id ?? "";
     const digestBytes = fromHex(digestHex)!;
-    const signedAt = new Date(nowSec * 1000).toISOString().replace(/\.\d{3}Z$/, "Z");
+    const signedAt = new Date(signingTime * 1000).toISOString().replace(/\.\d{3}Z$/, "Z");
     const v2Message = te.encode(`openface-witness-v2\n${witnessId}\n${signedAt}\n${digestHex}`) as Bytes;
 
     // Legacy unprefixed raw 32-byte sigV1 is kept for existing keys (allow_legacy_v1 === undefined)
@@ -1390,9 +1451,7 @@ signRoutes.post("/:id", async (c) => {
     const sigV2 = await signAndVerifyEd25519(seedHex, row.public_key_hex, v2Message);
     const sigV1 = includeV1 ? await signAndVerifyEd25519(seedHex, row.public_key_hex, digestBytes) : null;
 
-    await c.env.DB.prepare(
-      "UPDATE signing_keys SET last_signed_at = ?, sign_count = sign_count + 1 WHERE id = ?",
-    ).bind(nowSec, row.id).run();
+    if (!await recordSignature()) return cancelSigning();
     if (consumedApprovalId) {
       await recordApprovalConsumed(c.env.DB, device.owner_admin_id, consumedApprovalId, device.id, ip, 200).catch(() => undefined);
     }
@@ -1435,9 +1494,7 @@ signRoutes.post("/:id", async (c) => {
   const signatureHex = await signAndVerifyEd25519(seedHex, row.public_key_hex, msgBytes!);
   const signatureBytes = fromHex(signatureHex)!;
 
-  await c.env.DB.prepare(
-    "UPDATE signing_keys SET last_signed_at = ?, sign_count = sign_count + 1 WHERE id = ?",
-  ).bind(nowSec, row.id).run();
+  if (!await recordSignature()) return cancelSigning();
   if (consumedApprovalId) {
     await recordApprovalConsumed(c.env.DB, device.owner_admin_id, consumedApprovalId, device.id, ip, 200).catch(() => undefined);
   }

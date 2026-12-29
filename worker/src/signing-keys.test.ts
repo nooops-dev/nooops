@@ -426,6 +426,17 @@ describe("Signing keys API and device signing", () => {
     const data = JSON.parse(await decryptBackup(passphrase, bundle));
     const { signing_keys, ...older } = data;
     expect(signing_keys).toHaveLength(1);
+    expect(back.config.allow_legacy_v1).toBe(false);
+    const legacyKey = { ...signing_keys[0], config_json: JSON.stringify({ witness_id: "w-one" }) };
+    const legacyBundle = await encryptBackup(passphrase, JSON.stringify({ ...older, signing_keys: [legacyKey] }), 100_000);
+    const restore = async (confirm: boolean) => call("POST", "/backup/restore", {
+      passphrase, bundle: legacyBundle, totp_code: await code(), confirm_legacy_openface: confirm,
+    });
+    expect((await restore(false)).body.error).toContain("Confirm OpenFace compatibility");
+    expect((await restore(true)).body.restoredSigningKeys).toBe(1);
+    const [legacy] = (await call("GET", "/signing-keys")).body.signing_keys;
+    expect(legacy.config.allow_legacy_v1).toBe(true);
+    expect(legacy.public_key_hex).toBe(back.public_key_hex);
     const oldBundle = await encryptBackup(passphrase, JSON.stringify(older), 100_000);
     expect((await call("POST", "/backup/restore", { passphrase, bundle: oldBundle, totp_code: await code() })).body.restoredSigningKeys).toBe(0);
 
@@ -567,6 +578,15 @@ describe("Signing keys API and device signing", () => {
       config: { witness_id: "v2-node" },
     });
     expect(v2Only.status).toBe(201);
+    const start = await call("POST", "/device/start", { signing_key_id: v2Only.body.id });
+    const pending = await call("GET", "/device/pending?code=" + start.body.user_code);
+    expect(pending.status).toBe(400);
+    expect(pending.body.error).toContain("OpenFace compatibility");
+    const refused = await call("POST", "/device/approve", {
+      user_code: start.body.user_code, scopes: ["ann/infra"], allowed_services: [v2Only.body.id],
+      policy_preset: "developer", totp_code: await code(),
+    });
+    expect(refused.body.error).toContain("OpenFace compatibility");
     const digestHex = "c".repeat(64);
     const okDev = await addDevice();
     const signed = await signCall(v2Only.body.id, okDev.token, { digest_hex: digestHex });
@@ -585,7 +605,7 @@ it("pairs a witness for just one key and rejects a wider grant", async () => {
   const at = await folder();
   const created = await call("POST", "/signing-keys", {
     org_id: at.org_id, repo_id: at.id, name: "Lab witness",
-    preset: "openface-witness", config: { witness_id: "lab" }, mode: "generate",
+    preset: "openface-witness", config: { witness_id: "lab", allow_legacy_v1: true }, mode: "generate",
   });
   const keyId = created.body.id;
   const start = await call("POST", "/device/start", { signing_key_id: keyId });
@@ -609,4 +629,98 @@ it("pairs a witness for just one key and rejects a wider grant", async () => {
   expect((await call("GET", devices, undefined, "bob")).body.paired_device_id).toBeNull();
   const signed = await signCall(keyId, poll.body.device_token, { digest_hex: "a".repeat(64) });
   expect(signed.status).toBe(200);
+});
+
+describe("signing approval policy", () => {
+  async function setup(requireApproval: boolean) {
+    const at = await folder();
+    const key = await call("POST", "/signing-keys", {
+      org_id: at.org_id, repo_id: at.id, name: "Approval test", preset: "openface-witness",
+      config: { witness_id: "test", require_approval: requireApproval, allow_legacy_v1: true },
+    });
+    expect(key.status).toBe(201);
+    const device = await addDevice({ allowedServices: [key.body.id], maxCalls: 1, dailyCallLimit: 1 });
+    const sign = () => signCall(key.body.id, device.token, { digest_hex: "ab".repeat(32) });
+    return { sign, keyId: key.body.id };
+  }
+
+  it.each([true, false])("honors the key setting when general approvals are enabled=%s", async enabled => {
+    if (!enabled) await run("INSERT INTO approval_rules (owner_admin_id, rule_id, enabled, updated_at) VALUES ('ann','*',0,?)", now());
+    env.APPROVAL_HOLD_MS = "0";
+    const { sign, keyId } = await setup(true);
+    const pending = await sign();
+    expect(pending.status).toBe(403);
+    expect(pending.body.error.status).toBe("approval_pending");
+    // Critical approvals are always single-use in the dashboard, phone and API.
+    expect(await all("SELECT severity FROM approvals")).toEqual([{ severity: "critical" }]);
+    expect(await all("SELECT calls_used, daily_calls_used FROM devices")).toEqual([{ calls_used: 0, daily_calls_used: 0 }]);
+    await run("UPDATE approvals SET state='denied'");
+    expect((await sign()).body.error.status).toBe("approval_denied");
+    const change = await call("PATCH", "/signing-keys/" + keyId, {
+      config: { witness_id: "test", require_approval: false }, totp_code: await code(),
+    });
+    expect(change.status).toBe(200);
+    expect((await sign()).status).toBe(200);
+  });
+
+  it.each([
+    ["paused key", "UPDATE signing_keys SET enabled=0"],
+    ["changed key version", "UPDATE signing_keys SET version=version+1"],
+    ["expired device", "UPDATE devices SET expires_at=0"],
+    ["revoked device", "UPDATE devices SET revoked_at=1"],
+    ["removed scope", "UPDATE devices SET scopes_json='[]'"],
+    ["removed key grant", "UPDATE devices SET allowed_services_json='[]'"],
+    ["suspended owner", "UPDATE admins SET suspended_at=1 WHERE id='ann'"],
+    ["quiet deny", "UPDATE devices SET quiet_deny_until=4102444800"],
+  ])("cancels a held signature after %s", async (_, change) => {
+    env.APPROVAL_HOLD_MS = "2000";
+    env.APPROVAL_POLL_MS = "10";
+    const { sign } = await setup(true);
+    const result = sign();
+    await vi.waitFor(async () => {
+      expect(await all("SELECT state FROM approvals")).toEqual([{ state: "pending" }]);
+    }, { interval: 10 });
+    await run(change);
+    await run("UPDATE approvals SET state='approved'");
+    const response = await result;
+    expect(response.status).toBe(403);
+    expect(response.body).toEqual({ error: "signing_authorization_changed" });
+    expect(await all("SELECT sign_count FROM signing_keys")).toEqual([{ sign_count: 0 }]);
+    expect(await all("SELECT calls_used, daily_calls_used FROM devices")).toEqual([{ calls_used: 0, daily_calls_used: 0 }]);
+  });
+
+  it("withholds the result if the key is paused before recording success", async () => {
+    const { sign } = await setup(false);
+    const prepare = env.DB.prepare.bind(env.DB);
+    // Simulate a concurrent pause immediately before the final conditional write.
+    env.DB.prepare = (sql: string) => {
+      if (sql.includes("UPDATE signing_keys SET last_signed_at")) {
+        const statement = prepare(sql);
+        return {
+          bind: (...args: unknown[]) => ({
+            async run() {
+              await prepare("UPDATE signing_keys SET enabled=0").run();
+              return statement.bind(...args).run();
+            },
+          }),
+        };
+      }
+      return prepare(sql);
+    };
+    const response = await sign();
+    expect(response.status).toBe(403);
+    expect(response.body).toEqual({ error: "signing_authorization_changed" });
+    expect(await all("SELECT sign_count FROM signing_keys")).toEqual([{ sign_count: 0 }]);
+  });
+
+  it("requires fresh approval on retry after changing a key", async () => {
+    env.APPROVAL_HOLD_MS = "0";
+    const { sign } = await setup(true);
+    expect((await sign()).status).toBe(403);
+    await run("UPDATE approvals SET state='approved'");
+    await run("UPDATE signing_keys SET version=version+1");
+    expect((await sign()).body.error.status).toBe("approval_pending");
+    await run("UPDATE approvals SET state='approved' WHERE state='pending'");
+    expect((await sign()).status).toBe(200);
+  });
 });
