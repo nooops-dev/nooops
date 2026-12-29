@@ -3,6 +3,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import * as readline from "node:readline/promises";
+import { verifyWitnessResponse } from "./openface.js";
 import * as crypto from "node:crypto";
 import { webcrypto } from "node:crypto";
 import { sanitizeSingleLineText } from "@nooops/shared";
@@ -1534,6 +1535,7 @@ export async function cmdConnect(args: string[], opts?: ConnectRuntimeOptions): 
 
   if (signingKeyId) {
     const env = opts?.env ?? process.env;
+    writeErr("  OpenFace requires a dedicated key with v1 + v2 compatibility enabled.\n");
     if (forcePassphrase) throw new Error("OpenFace needs noninteractive credential storage.");
     if (!keychainOnly && env.NOOOPS_KEYCHAIN_ONLY !== "1") {
       const socket = resolveDaemonSocketPath(env, opts?.daemonSocketPath);
@@ -2445,7 +2447,7 @@ export function formatHelpText(
   const sections: Record<string, string[]> = {
     openface: [
       theme.bold(theme.bright("OpenFace Witness")),
-      cmdRow("nooops connect --openface-key ID", "Pair one signing key from the Vault"),
+      cmdRow("nooops connect --openface-key ID", "Pair a dedicated key with OpenFace compatibility (v1 + v2)"),
       cmdRow("nooops sign openface ID", "Read an OpenFace signing request from stdin"),
     ],
     device: [
@@ -2977,17 +2979,12 @@ async function signOpenFace(args: string[]): Promise<void> {
       method: "POST",
       headers: { authorization: `Bearer ${session.deviceToken}`, "content-type": "application/json" },
       body: JSON.stringify({ digest_hex: digest }),
-      signal: AbortSignal.timeout(20_000),
+      signal: AbortSignal.timeout(65_000),
     }, { redactToken: session.deviceToken, rejectRedirects: true });
     if (!response.ok) throw new Error(`OpenFace signing failed (HTTP ${response.status}).`);
     result = await response.json();
   }
-  if (result?.preset !== "openface-witness" || result.key_id !== keyId ||
-      result.digest_hex !== digest || result.witness_id !== request.witness_id) {
-    throw new Error("Unexpected OpenFace signing response.");
-  }
-  const { witness_id, public_key_hex, signed_at, signature_hex, signature_v2_hex } = result;
-  console.log(JSON.stringify({ witness_id, public_key_hex, signed_at, signature_hex, signature_v2_hex }));
+  console.log(JSON.stringify(verifyWitnessResponse(result, keyId, request.witness_id, digest)));
 }
 
 async function main(): Promise<void> {

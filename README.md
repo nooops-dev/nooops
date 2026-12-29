@@ -138,7 +138,7 @@ nooops call openai /v1/models
 | `nooops` | Open the interactive grouped menu (arrow keys, `Enter`/`Right` to open, `Left`/`Esc` to go back). |
 | `nooops help [topic]` | Show a short command overview or focused help for `device`, `agents`, `api`, `ssh`, `openface`, `maintenance`, `env`, or `all`. |
 | `nooops connect [--openface-key ID]` | Pin the server URL and pair this device (stores token in `nooopsd`, OS Keychain / Windows DPAPI, or passphrase-encrypted `token.enc`; pass `--keychain-only` to disallow file fallback, or `--openface-key ID` to restrict pairing to one OpenFace witness key). |
-| `nooops sign openface <id>` | Sign a verified OpenFace witness request read from stdin via `nooopsd` or your paired device session. |
+| `nooops sign openface <id>` | Read a witness request from stdin and verify both signatures before returning it. Enable **OpenFace compatibility** at creation on a dedicated key. |
 | `nooops status` | Inspect active storage backend, server origin, and protection mode. |
 | `nooops env` | Export base URLs and device tokens so standard SDKs route through NoOops. |
 | `nooops mcp` | Start the local stdio MCP server for AI coding agents. |

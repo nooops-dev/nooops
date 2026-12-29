@@ -1,5 +1,5 @@
 pkgname=nooops
-pkgver=0.1.17
+pkgver=0.1.18
 pkgrel=1
 pkgdesc="Scoped API key broker CLI and privilege-separated systemd-creds daemon"
 arch=('any')

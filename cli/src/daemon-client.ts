@@ -246,7 +246,7 @@ export function verifyDaemonSocketSafety(socketPath: string, opts?: DaemonSocket
  */
 export const CALL_TIMEOUT_MS = 70_000;
 
-const SLOW_CALL_OPS = new Set(["call"]);
+const SLOW_CALL_OPS = new Set(["call", "sign_openface"]);
 
 export function daemonTimeoutMessage(op: string): string {
   if (SLOW_CALL_OPS.has(op)) {

@@ -28,6 +28,7 @@ jobs:
         run: npm audit --omit=dev --audit-level=high
       - run: npm run typecheck
       - run: npm test
+      - run: node --test scripts/release-pr.test.mjs
       - run: node --experimental-strip-types --test scripts/check-deploy.test.mjs
       - name: Reproducible build check
         run: bash scripts/check-reproducible.sh
