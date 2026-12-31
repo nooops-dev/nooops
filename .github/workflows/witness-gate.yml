@@ -1,0 +1,99 @@
+name: Rehearse witness preview signing
+on:
+  pull_request:
+    types: [opened]
+    branches: [main]
+    paths: ['.github/workflows/witness-gate.yml']
+
+permissions:
+  contents: read
+
+env:
+  TEST_ROOT_SHA256: 26cfde98d4a8611122c0bcd5ae3a2731789d4e39a2a076e0e21a603b311cadf5
+  TEST_FILE: nooops-witness-0.0.0-preview.1-linux-amd64.tar.gz
+  TEST_SHA256: fca474dc7bec0ed685174496b7721bb3ae10b90433d67b316c96b4bbb347213c
+
+jobs:
+  first:
+    if: >-
+      github.repository == 'nooops-dev/nooops' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.user.login == 'nooops-ci-bot[bot]' &&
+      github.head_ref == 'ci/witness-gate-e1c72b6a' &&
+      github.event.pull_request.draft &&
+      github.actor == 'nooops-ci-bot[bot]' &&
+      github.triggering_actor == 'nooops-ci-bot[bot]' &&
+      github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment:
+      name: witness-preview-test-e1c72b6a-1
+      deployment: false
+    outputs:
+      partial: ${{ steps.sign.outputs.partial }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: "22"
+          package-manager-cache: false
+      - name: Sign the fixture
+        id: sign
+        env:
+          TEST_ROOT: ${{ secrets.PREVIEW_TEST_ROOT }}
+          PREVIEW_TARGET_KEY: ${{ secrets.PREVIEW_TEST_TARGET_KEY_1 }}
+        run: |
+          set -euo pipefail
+          printf '%s' "$TEST_ROOT" > "$RUNNER_TEMP/root.json"
+          printf '%s\n' 'NoOops witness signing rehearsal' > "$RUNNER_TEMP/$TEST_FILE"
+          node --experimental-strip-types scripts/sign-preview.mjs first \
+            --root "$RUNNER_TEMP/root.json" --root-sha256 "$TEST_ROOT_SHA256" \
+            --file "$RUNNER_TEMP/$TEST_FILE" --sha256 "$TEST_SHA256" \
+            --version 0.0.0-preview.1 --sequence 1 > "$RUNNER_TEMP/partial.json"
+          printf 'partial=%s\n' "$(jq -c . "$RUNNER_TEMP/partial.json")" >> "$GITHUB_OUTPUT"
+
+  second:
+    needs: first
+    if: github.run_attempt == 1 && github.triggering_actor == 'nooops-ci-bot[bot]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment:
+      name: witness-preview-test-e1c72b6a-2
+      deployment: false
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: "22"
+          package-manager-cache: false
+      - name: Recreate the fixture and add the second signature
+        env:
+          PARTIAL: ${{ needs.first.outputs.partial }}
+          TEST_ROOT: ${{ secrets.PREVIEW_TEST_ROOT }}
+          PREVIEW_TARGET_KEY: ${{ secrets.PREVIEW_TEST_TARGET_KEY_2 }}
+          PREVIEW_TIMESTAMP_KEY: ${{ secrets.PREVIEW_TEST_TIMESTAMP_KEY }}
+        run: |
+          set -euo pipefail
+          printf '%s' "$TEST_ROOT" > "$RUNNER_TEMP/root.json"
+          printf '%s' "$PARTIAL" > "$RUNNER_TEMP/partial.json"
+          printf '%s\n' 'NoOops witness signing rehearsal' > "$RUNNER_TEMP/$TEST_FILE"
+          node --experimental-strip-types scripts/sign-preview.mjs second \
+            --root "$RUNNER_TEMP/root.json" --root-sha256 "$TEST_ROOT_SHA256" \
+            --file "$RUNNER_TEMP/$TEST_FILE" --sha256 "$TEST_SHA256" \
+            --version 0.0.0-preview.1 --sequence 1 \
+            --metadata "$RUNNER_TEMP/partial.json" > "$RUNNER_TEMP/preview.json"
+      - name: Verify without signing keys
+        run: |
+          set -euo pipefail
+          test -z "${PREVIEW_TARGET_KEY:-}" && test -z "${PREVIEW_TIMESTAMP_KEY:-}" || exit 1
+          node --experimental-strip-types scripts/sign-preview.mjs verify \
+            --root "$RUNNER_TEMP/root.json" --root-sha256 "$TEST_ROOT_SHA256" \
+            --file "$RUNNER_TEMP/$TEST_FILE" --sha256 "$TEST_SHA256" \
+            --version 0.0.0-preview.1 --sequence 1 \
+            --metadata "$RUNNER_TEMP/preview.json"
