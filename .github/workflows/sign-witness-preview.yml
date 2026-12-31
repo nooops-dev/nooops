@@ -1,0 +1,125 @@
+name: Sign witness preview
+
+# Only the dedicated build can call this workflow. No release or repository writes.
+on:
+  workflow_call:
+    inputs:
+      version:
+        required: true
+        type: string
+      sha256:
+        required: true
+        type: string
+    outputs:
+      metadata:
+        description: Verified preview.json for the exact candidate archive
+        value: ${{ jobs.second.outputs.metadata }}
+
+permissions:
+  contents: read
+
+concurrency:
+  group: witness-preview-signing
+  cancel-in-progress: false
+
+env:
+  VERSION: ${{ inputs.version }}
+  DIGEST: ${{ inputs.sha256 }}
+  ROOT_FILE: scripts/witness-preview-root.json
+
+jobs:
+  first:
+    if: >-
+      github.repository == 'nooops-dev/nooops' &&
+      github.workflow_ref == 'nooops-dev/nooops/.github/workflows/build-witness-preview.yml@refs/heads/main' &&
+      github.event_name == 'workflow_dispatch' &&
+      github.ref == 'refs/heads/main' &&
+      github.actor == 'nooops-ci-bot[bot]' &&
+      github.triggering_actor == 'nooops-ci-bot[bot]' &&
+      github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment:
+      name: witness-preview-1
+      deployment: false
+    outputs:
+      partial: ${{ steps.sign.outputs.partial }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: "22"
+          package-manager-cache: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: witness-candidate
+          path: ${{ runner.temp }}/candidate
+      - name: Check the approved digest and sign the archive metadata
+        id: sign
+        env:
+          ROOT_PIN: ${{ vars.PREVIEW_ROOT_SHA256 }}
+          PREVIEW_TARGET_KEY: ${{ secrets.PREVIEW_TARGET_KEY_1 }}
+        run: |
+          set -euo pipefail
+          file="$RUNNER_TEMP/candidate/nooops-witness-${VERSION}-linux-amd64.tar.gz"
+          node --experimental-strip-types scripts/sign-preview.mjs first \
+            --root "$ROOT_FILE" --root-sha256 "$ROOT_PIN" \
+            --file "$file" --sha256 "$DIGEST" --version "$VERSION" \
+            --sequence "$GITHUB_RUN_NUMBER" > "$RUNNER_TEMP/partial.json"
+          jq -er '"partial=" + tojson' "$RUNNER_TEMP/partial.json" >> "$GITHUB_OUTPUT"
+          printf 'Witness %s, sequence %s\n\nSHA-256 `%s`\n' \
+            "$VERSION" "$GITHUB_RUN_NUMBER" "$DIGEST" >> "$GITHUB_STEP_SUMMARY"
+
+  second:
+    needs: first
+    if: >-
+      needs.first.result == 'success' &&
+      github.run_attempt == 1 &&
+      github.triggering_actor == 'nooops-ci-bot[bot]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment:
+      name: witness-preview-2
+      deployment: false
+    outputs:
+      metadata: ${{ steps.verify.outputs.metadata }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: "22"
+          package-manager-cache: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: witness-candidate
+          path: ${{ runner.temp }}/candidate
+      - name: Recheck the archive and first signature after approval
+        env:
+          PARTIAL: ${{ needs.first.outputs.partial }}
+          ROOT_PIN: ${{ vars.PREVIEW_ROOT_SHA256 }}
+          PREVIEW_TARGET_KEY: ${{ secrets.PREVIEW_TARGET_KEY_2 }}
+          PREVIEW_TIMESTAMP_KEY: ${{ secrets.PREVIEW_TIMESTAMP_KEY }}
+        run: |
+          set -euo pipefail
+          printf '%s' "$PARTIAL" > "$RUNNER_TEMP/partial.json"
+          node --experimental-strip-types scripts/sign-preview.mjs second \
+            --root "$ROOT_FILE" --root-sha256 "$ROOT_PIN" \
+            --file "$RUNNER_TEMP/candidate/nooops-witness-${VERSION}-linux-amd64.tar.gz" \
+            --sha256 "$DIGEST" --version "$VERSION" --sequence "$GITHUB_RUN_NUMBER" \
+            --metadata "$RUNNER_TEMP/partial.json" > "$RUNNER_TEMP/preview.json"
+      - name: Verify without private keys
+        id: verify
+        env:
+          ROOT_PIN: ${{ vars.PREVIEW_ROOT_SHA256 }}
+        run: |
+          set -euo pipefail
+          node --experimental-strip-types scripts/sign-preview.mjs verify \
+            --root "$ROOT_FILE" --root-sha256 "$ROOT_PIN" \
+            --file "$RUNNER_TEMP/candidate/nooops-witness-${VERSION}-linux-amd64.tar.gz" \
+            --sha256 "$DIGEST" --version "$VERSION" --sequence "$GITHUB_RUN_NUMBER" \
+            --metadata "$RUNNER_TEMP/preview.json"
+          jq -er '"metadata=" + tojson' "$RUNNER_TEMP/preview.json" >> "$GITHUB_OUTPUT"

@@ -1,0 +1,54 @@
+{
+  "signed": {
+    "type": "root",
+    "version": 1,
+    "expires": "2027-12-31T08:43:14.454Z",
+    "keys": {
+      "cc062387f0ef61e0": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAL9XGE0ROgRUwj+hWsg9BxJ04snH2QtIw9s1t4IqtZ1A=\n-----END PUBLIC KEY-----\n",
+      "970569a98bd9f752": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAW8QWo6CkVMy19c1Rdi5W4z+rSjBT6WYolwMUpp0C964=\n-----END PUBLIC KEY-----\n",
+      "9d42c79c98d18ba7": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEA7skouyZG0AhQYQ6QHDBIUs8UEY2ImLAQNLokxADE8wI=\n-----END PUBLIC KEY-----\n",
+      "0631c49ad5ab7aea": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAohpFdfqUkHJTsLB20HZMAKMpDIq0Bfy7cHE/HekFYWo=\n-----END PUBLIC KEY-----\n",
+      "895d9caf46a4872a": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEABeeaGqCibOXowS5vcWTR55Vu6KAc3szDwHplQYdqaaI=\n-----END PUBLIC KEY-----\n",
+      "43922da42bc315d1": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAjmSjBn2SaV5GzcZM411uLgOiWL3lpmMC6XbDfwSkiu4=\n-----END PUBLIC KEY-----\n",
+      "1e5638dea3b7a228": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAJhXE3uEDtD8et3EJVfmWUXm0OgiEg3VIE5oSfeYREFg=\n-----END PUBLIC KEY-----\n"
+    },
+    "roles": {
+      "root": {
+        "keyids": [
+          "cc062387f0ef61e0",
+          "970569a98bd9f752",
+          "9d42c79c98d18ba7"
+        ],
+        "threshold": 2
+      },
+      "targets": {
+        "keyids": [
+          "0631c49ad5ab7aea",
+          "895d9caf46a4872a",
+          "43922da42bc315d1"
+        ],
+        "threshold": 2
+      },
+      "timestamp": {
+        "keyids": [
+          "1e5638dea3b7a228"
+        ],
+        "threshold": 1
+      }
+    }
+  },
+  "signatures": [
+    {
+      "keyid": "cc062387f0ef61e0",
+      "sig": "wx2XJDc1ABF/yZITxtUKuZGB9mc+ilYEK7CAtfTRVCImVBaDIPJ61io4uVhZEtovYizgnulceFZZQ8tr1XlqCw=="
+    },
+    {
+      "keyid": "970569a98bd9f752",
+      "sig": "BYAmyUEBS/smxW51LL5O+TGdWvesCiCYCNx7LmhoWtAnbwF/jA97pdfvG8JAY3S5/Djft28UPcvv0375RrhJBw=="
+    },
+    {
+      "keyid": "9d42c79c98d18ba7",
+      "sig": "eD9EIn0iZTPy5hfMptBUupSiKn2suUx1TkGTlxm5Uhv8Yx2GpJkj03+EucbNExHHKlBqxRI/OahWR3S/7rtnCQ=="
+    }
+  ]
+}
