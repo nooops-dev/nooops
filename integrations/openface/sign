@@ -1,0 +1,2 @@
+#!/bin/sh
+exec socat -t 85 STDIO UNIX-CONNECT:/run/witness/sign.sock

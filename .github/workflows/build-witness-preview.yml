@@ -1,0 +1,85 @@
+name: Prepare witness preview
+run-name: Witness ${{ inputs.version }} / ${{ inputs.sha256 }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Exact X.Y.Z-preview.N identifier
+        type: string
+        required: true
+      sha256:
+        description: SHA-256 from the independent local build of this main commit
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    if: >-
+      github.repository == 'nooops-dev/nooops' &&
+      github.ref == 'refs/heads/main' &&
+      github.actor == 'nooops-ci-bot[bot]' &&
+      github.triggering_actor == 'nooops-ci-bot[bot]' &&
+      github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: openface-ai/openface
+          ref: 7fb456a86a0c8eb98fb5d483381ee30f9a69f59a
+          path: upstream
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: "22.24.0"
+          package-manager-cache: false
+      - name: Reproduce the local build before requesting signatures
+        env:
+          VERSION: ${{ inputs.version }}
+          DIGEST: ${{ inputs.sha256 }}
+          GOTOOLCHAIN: go1.27.5
+        run: |
+          set -euo pipefail
+          [[ "$DIGEST" =~ ^[a-f0-9]{64}$ ]]
+          bash scripts/build-witness-preview.sh "$VERSION" upstream "$RUNNER_TEMP/candidate"
+          file="$RUNNER_TEMP/candidate/nooops-witness-${VERSION}-linux-amd64.tar.gz"
+          printf '%s  %s\n' "$DIGEST" "$file" | sha256sum --check --strict
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: witness-candidate
+          path: ${{ runner.temp }}/candidate/*.tar.gz
+          if-no-files-found: error
+          retention-days: 1
+
+  sign:
+    needs: build
+    uses: ./.github/workflows/sign-witness-preview.yml
+    with:
+      version: ${{ inputs.version }}
+      sha256: ${{ inputs.sha256 }}
+
+  collect:
+    needs: sign
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Save only verified public metadata
+        env:
+          METADATA: ${{ needs.sign.outputs.metadata }}
+        run: |
+          set -euo pipefail
+          test -n "$METADATA"
+          printf '%s\n' "$METADATA" > "$RUNNER_TEMP/preview.json"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: witness-metadata
+          path: ${{ runner.temp }}/preview.json
+          if-no-files-found: error
+          retention-days: 1
