@@ -60,6 +60,6 @@ test -z "$(find "$stage" \( -type l -o -name '.env*' -o -name '*.key' -o -name '
 archive="$output/nooops-witness-$version-linux-amd64.tar.gz"
 test ! -e "$archive"
 tar -C "$work" --sort=name --format=gnu --owner=0 --group=0 --numeric-owner \
-  --mode='u+rwX,go+rX,go-w' --mtime="@$(git show -s --format=%ct "$source_commit")" \
+  --mode='u+rwX,go+rX,go-w,a-s' --mtime="@$(git show -s --format=%ct "$source_commit")" \
   -cf - nooops-witness | gzip -n -9 > "$archive"
 sha256sum "$archive"
